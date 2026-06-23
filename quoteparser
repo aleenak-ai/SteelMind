@@ -1,0 +1,2704 @@
+import mammoth from "mammoth";
+import fs from "fs";
+import { execSync } from "child_process";
+import path from "path";
+import OpenAI from "openai";
+import XLSX from "xlsx";
+
+export interface QuoteLineItem {
+  qty: number;
+  size: string;
+  grade: string;
+  length: string;
+  len_dec: string;
+  pmark: string;
+  seq: number;
+  /** Optional: weight printed on the source document (lbs per piece). */
+  printedWeight?: number;
+  /** Sanity-check status filled in by validateWeights(). */
+  weightCheck?: {
+    status: "ok" | "warn" | "unknown";
+    expectedLbs?: number;
+    diffPct?: number;
+    note?: string;
+  };
+}
+
+// AISC nominal weight per foot (lb/ft) for common shapes.
+// Source: AISC Manual v15, plus a handful of historic shapes still in service.
+// Used for the post-parse sanity check: expected_wt = lb_per_ft × length_ft × qty.
+// If your shape isn't here we just skip the check (status "unknown").
+const WEIGHT_PER_FOOT: Record<string, number> = {
+  // W-shapes (depth × weight; key matches "W{D}X{W}")
+  "W4X13":13,"W5X16":16,"W5X19":19,
+  "W6X9":9,"W6X12":12,"W6X15":15,"W6X16":16,"W6X20":20,"W6X25":25,
+  "W8X10":10,"W8X13":13,"W8X15":15,"W8X18":18,"W8X21":21,"W8X24":24,"W8X28":28,"W8X31":31,"W8X35":35,"W8X40":40,"W8X48":48,"W8X58":58,"W8X67":67,
+  "W10X12":12,"W10X15":15,"W10X17":17,"W10X19":19,"W10X22":22,"W10X26":26,"W10X30":30,"W10X33":33,"W10X39":39,"W10X45":45,"W10X49":49,"W10X54":54,"W10X60":60,"W10X68":68,"W10X77":77,"W10X88":88,"W10X100":100,"W10X112":112,
+  "W12X14":14,"W12X16":16,"W12X19":19,"W12X22":22,"W12X26":26,"W12X30":30,"W12X35":35,"W12X40":40,"W12X45":45,"W12X50":50,"W12X53":53,"W12X58":58,"W12X65":65,"W12X72":72,"W12X79":79,"W12X87":87,"W12X96":96,"W12X106":106,"W12X120":120,"W12X136":136,"W12X152":152,"W12X170":170,"W12X190":190,"W12X210":210,"W12X230":230,"W12X252":252,"W12X279":279,"W12X305":305,"W12X336":336,
+  "W14X22":22,"W14X26":26,"W14X30":30,"W14X34":34,"W14X38":38,"W14X43":43,"W14X48":48,"W14X53":53,"W14X61":61,"W14X68":68,"W14X74":74,"W14X82":82,"W14X90":90,"W14X99":99,"W14X109":109,"W14X120":120,"W14X132":132,"W14X145":145,"W14X159":159,"W14X176":176,"W14X193":193,"W14X211":211,"W14X233":233,"W14X257":257,"W14X283":283,"W14X311":311,"W14X342":342,"W14X370":370,"W14X398":398,"W14X426":426,"W14X455":455,"W14X500":500,"W14X550":550,"W14X605":605,"W14X665":665,"W14X730":730,
+  "W16X26":26,"W16X31":31,"W16X36":36,"W16X40":40,"W16X45":45,"W16X50":50,"W16X57":57,"W16X67":67,"W16X77":77,"W16X89":89,"W16X100":100,
+  "W18X35":35,"W18X40":40,"W18X46":46,"W18X50":50,"W18X55":55,"W18X60":60,"W18X65":65,"W18X71":71,"W18X76":76,"W18X86":86,"W18X97":97,"W18X106":106,"W18X119":119,"W18X130":130,"W18X143":143,"W18X158":158,"W18X175":175,"W18X192":192,"W18X211":211,"W18X234":234,"W18X258":258,"W18X283":283,"W18X311":311,
+  "W21X44":44,"W21X48":48,"W21X50":50,"W21X55":55,"W21X57":57,"W21X62":62,"W21X68":68,"W21X73":73,"W21X83":83,"W21X93":93,"W21X101":101,"W21X111":111,"W21X122":122,"W21X132":132,"W21X147":147,"W21X166":166,"W21X182":182,"W21X201":201,
+  "W24X55":55,"W24X62":62,"W24X68":68,"W24X76":76,"W24X84":84,"W24X94":94,"W24X103":103,"W24X104":104,"W24X117":117,"W24X131":131,"W24X146":146,"W24X162":162,"W24X176":176,"W24X192":192,"W24X207":207,"W24X229":229,"W24X250":250,"W24X279":279,"W24X306":306,"W24X335":335,"W24X370":370,
+  "W27X84":84,"W27X94":94,"W27X102":102,"W27X114":114,"W27X129":129,"W27X146":146,"W27X161":161,"W27X178":178,"W27X194":194,"W27X217":217,"W27X235":235,"W27X258":258,"W27X281":281,"W27X307":307,"W27X336":336,"W27X368":368,"W27X539":539,
+  "W30X90":90,"W30X99":99,"W30X108":108,"W30X116":116,"W30X124":124,"W30X132":132,"W30X148":148,"W30X173":173,"W30X191":191,"W30X211":211,"W30X235":235,"W30X261":261,"W30X292":292,"W30X326":326,"W30X357":357,"W30X391":391,
+  "W33X118":118,"W33X130":130,"W33X141":141,"W33X152":152,"W33X169":169,"W33X201":201,"W33X221":221,"W33X241":241,"W33X263":263,"W33X291":291,"W33X318":318,"W33X354":354,"W33X387":387,
+  "W36X135":135,"W36X150":150,"W36X160":160,"W36X170":170,"W36X182":182,"W36X194":194,"W36X210":210,"W36X231":231,"W36X247":247,"W36X262":262,"W36X282":282,"W36X302":302,"W36X330":330,"W36X361":361,"W36X395":395,"W36X441":441,"W36X487":487,"W36X529":529,
+  "W40X149":149,"W40X167":167,"W40X183":183,"W40X211":211,"W40X235":235,"W40X249":249,"W40X277":277,"W40X294":294,"W40X327":327,"W40X331":331,"W40X392":392,"W40X397":397,"W40X431":431,"W40X503":503,
+  // C-shapes (Channels)
+  "C3X4.1":4.1,"C3X5":5,"C3X6":6,"C4X5.4":5.4,"C4X7.25":7.25,
+  "C5X6.7":6.7,"C5X9":9,"C6X8.2":8.2,"C6X10.5":10.5,"C6X13":13,
+  "C7X9.8":9.8,"C7X12.25":12.25,"C7X14.75":14.75,
+  "C8X11.5":11.5,"C8X13.7":13.7,"C8X18.7":18.7,
+  "C9X13.4":13.4,"C9X15":15,"C9X20":20,
+  "C10X15.3":15.3,"C10X20":20,"C10X25":25,"C10X30":30,
+  "C12X20.7":20.7,"C12X25":25,"C12X30":30,
+  "C15X33.9":33.9,"C15X40":40,"C15X50":50,
+  // MC-shapes
+  "MC6X12":12,"MC6X15.1":15.1,"MC6X16.3":16.3,"MC6X18":18,
+  "MC8X18.7":18.7,"MC8X20":20,"MC8X21.4":21.4,"MC8X22.8":22.8,
+  "MC10X22":22,"MC10X25":25,"MC10X28.5":28.5,"MC10X33.6":33.6,"MC10X41.1":41.1,
+  "MC12X31":31,"MC12X35":35,"MC12X40":40,"MC12X45":45,"MC12X50":50,
+  "MC13X31.8":31.8,"MC13X35":35,"MC13X40":40,"MC13X50":50,
+  "MC18X42.7":42.7,"MC18X45.8":45.8,"MC18X51.9":51.9,"MC18X58":58,
+  // HP-shapes (bearing piles)
+  "HP8X36":36,"HP10X42":42,"HP10X57":57,"HP12X53":53,"HP12X63":63,"HP12X74":74,"HP12X84":84,
+  "HP14X73":73,"HP14X89":89,"HP14X102":102,"HP14X117":117,
+  "HP16X88":88,"HP16X101":101,"HP16X121":121,"HP16X141":141,"HP16X162":162,"HP16X183":183,
+  "HP18X135":135,"HP18X157":157,"HP18X181":181,"HP18X204":204,
+};
+
+function normalizeShapeKey(size: string): string {
+  // Normalise things like "W 8 x 24", "W8x24", "TS6X4X1/4" (HSS), "HSS6X4X1/4".
+  // For weight lookup we only handle WF/C/MC/HP shapes here; HSS/Plates/Angles are
+  // intentionally skipped — their weight depends on wall thickness so qty×lb/ft
+  // isn't a single lookup.
+  return size.toUpperCase().replace(/\s+/g, "").replace(/×/g, "X");
+}
+
+/**
+ * Validate that each item's printed weight (if available) matches what the
+ * length × AISC weight-per-foot would predict. Mutates the items in place.
+ *
+ * - status="ok"     → printed weight agrees within ~1.5% (covers fabrication add-ons)
+ * - status="warn"   → printed weight differs by more than 1.5% — likely OCR length error
+ * - status="unknown"→ no printed weight or shape not in the WEIGHT_PER_FOOT table
+ */
+export function validateWeights(items: QuoteLineItem[]): { warnings: number; checked: number } {
+  let warnings = 0;
+  let checked = 0;
+  for (const it of items) {
+    if (it.printedWeight == null || it.printedWeight <= 0) {
+      it.weightCheck = { status: "unknown", note: "no printed weight" };
+      continue;
+    }
+    const key = normalizeShapeKey(it.size);
+    const lbPerFt = WEIGHT_PER_FOOT[key];
+    if (!lbPerFt) {
+      it.weightCheck = { status: "unknown", note: `shape ${it.size} not in weight table` };
+      continue;
+    }
+    const lenFt = parseFloat(it.len_dec) || parseLengthToDecimal(it.length);
+    if (!lenFt || lenFt <= 0) {
+      it.weightCheck = { status: "unknown", note: "could not parse length" };
+      continue;
+    }
+    // Per-piece expected weight (printed weight on bill-of-material is per piece, not total).
+    const expected = lbPerFt * lenFt;
+    const diffPct = ((it.printedWeight - expected) / expected) * 100;
+    checked++;
+    // Connection material (plates, copes, holes) typically adds 1-3% on beams; rarely > 1.5%.
+    // A negative diff (printed < expected) is a strong signal the length is too long → OCR error.
+    const tolPct = 1.5;
+    if (Math.abs(diffPct) > tolPct) {
+      warnings++;
+      it.weightCheck = {
+        status: "warn",
+        expectedLbs: Math.round(expected * 10) / 10,
+        diffPct: Math.round(diffPct * 10) / 10,
+        note: diffPct < 0
+          ? `printed weight ${it.printedWeight} is ${Math.abs(Math.round(diffPct*10)/10)}% LESS than expected (${expected.toFixed(1)} lbs) — length may be too long`
+          : `printed weight ${it.printedWeight} is ${Math.round(diffPct*10)/10}% MORE than expected (${expected.toFixed(1)} lbs) — length may be too short`,
+      };
+    } else {
+      it.weightCheck = {
+        status: "ok",
+        expectedLbs: Math.round(expected * 10) / 10,
+        diffPct: Math.round(diffPct * 10) / 10,
+      };
+    }
+  }
+  return { warnings, checked };
+}
+
+// Normalize any length string to canonical format: FEET'-INCHES FRACTION"
+// e.g. 30'6-1/4" → 30'-6 1/4"  |  "  3    '  9  - 7  / 16 \"" → 3'-9 7/16"
+export function normalizeLengthStr(raw: string): string {
+  let s = raw.trim()
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/\s*FT\.?\s*/i, "'")
+    .replace(/\s*IN\.?\s*/i, '"');
+
+  // Collapse excessive whitespace: normalise spaces around /, ', "
+  s = s
+    .replace(/\s*\/\s*/g, "/")    // "7  /  16" → "7/16"
+    .replace(/\s+/g, " ")          // collapse multiple spaces to one
+    .trim();
+
+  // Match: FEET' [-] INCHES ["] [fraction]
+  // Handles: 10'-6 1/4, 10'6"1/4, 24'0"1/4, 34'10", 44', 44'-0, etc.
+  const m = s.match(/^(\d+)\s*[']\s*-?\s*(\d+)?\s*[""]?\s*(?:[-\s]*(\d+)\/(\d+))?\s*"?$/);
+  if (m) {
+    const feet = m[1];
+    const inches = m[2] ?? "0";
+    let frac = "";
+    if (m[3] && m[4]) frac = ` ${m[3]}/${m[4]}`;
+    return `${feet}'-${inches}${frac}`;
+  }
+
+  // Strip trailing inch mark if present, keep the rest as-is
+  return s.replace(/"$/, "").trim();
+}
+
+export function parseLengthToDecimal(lengthStr: string): number {
+  let cleaned = lengthStr.trim().replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"').replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+
+  cleaned = cleaned.replace(/\s*FT\.?\s*/i, "'").replace(/\s*IN\.?\s*/i, '"');
+  // Collapse spaces around / and within length tokens (e.g. "3    '  9  - 7  / 16")
+  cleaned = cleaned.replace(/\s*\/\s*/g, "/").replace(/\s+/g, " ").trim();
+
+  const match = cleaned.match(/^(\d+)\s*[''\u2032]\s*-?\s*(\d+)?(?:\s*[- ]\s*(\d+)\/(\d+))?(?:\s+(\d+)\/(\d+))?[""\u2033]?$/);
+  if (!match) {
+    const simpleFeet = cleaned.match(/^(\d+)[''\u2032]?$/);
+    if (simpleFeet) {
+      return parseFloat(simpleFeet[1]);
+    }
+    const justInches = cleaned.match(/^(\d+)(?:\s+(\d+)\/(\d+))?[""\u2033]$/);
+    if (justInches) {
+      let inches = parseInt(justInches[1], 10);
+      if (justInches[2] && justInches[3]) {
+        inches += parseInt(justInches[2], 10) / parseInt(justInches[3], 10);
+      }
+      return Math.round((inches / 12) * 10000) / 10000;
+    }
+    return 0;
+  }
+
+  const feet = parseInt(match[1], 10);
+  const inches = match[2] ? parseInt(match[2], 10) : 0;
+  let fractionInches = 0;
+  if (match[3] && match[4]) {
+    fractionInches = parseInt(match[3], 10) / parseInt(match[4], 10);
+  } else if (match[5] && match[6]) {
+    fractionInches = parseInt(match[5], 10) / parseInt(match[6], 10);
+  }
+
+  const totalFeet = feet + (inches + fractionInches) / 12;
+  return Math.round(totalFeet * 10000) / 10000;
+}
+
+export async function parseQuoteDocx(filePath: string): Promise<QuoteLineItem[]> {
+  const buffer = fs.readFileSync(filePath);
+  const result = await mammoth.extractRawText({ buffer });
+  return parseQuoteText(result.value);
+}
+
+/**
+ * Detect the on-disk format of an uploaded "Word" file by inspecting its
+ * leading bytes. Word `.docx` is a ZIP container (PK\x03\x04); legacy `.doc`
+ * is the OLE2 Compound Binary Format (D0 CF 11 E0 A1 B1 1A E1).
+ *
+ * Returns "docx" | "legacy-doc" | "unknown" — never trust the file extension
+ * alone, since users routinely upload `.doc`-renamed files of either kind.
+ */
+export function detectWordFormat(filePath: string): "docx" | "legacy-doc" | "unknown" {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const head = Buffer.alloc(8);
+    const n = fs.readSync(fd, head, 0, 8, 0);
+    if (n >= 4 && head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04) {
+      return "docx";
+    }
+    if (
+      n >= 8 &&
+      head[0] === 0xd0 && head[1] === 0xcf && head[2] === 0x11 && head[3] === 0xe0 &&
+      head[4] === 0xa1 && head[5] === 0xb1 && head[6] === 0x1a && head[7] === 0xe1
+    ) {
+      return "legacy-doc";
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* noop */ }
+    }
+  }
+}
+
+/**
+ * Marker class for parser errors that are safe to surface to the end user
+ * (e.g. "this .doc could not be read; try saving as .docx"). The route
+ * handler uses `instanceof` to decide whether to echo `err.message` back
+ * verbatim (HTTP 400) or hide it behind a generic 500.
+ */
+export class UserFacingParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UserFacingParseError";
+  }
+}
+
+/**
+ * Some legacy `.doc` quote forms (notably the JOE BUSH & ASSOCIATES template)
+ * lay each line item out as a 7-column pipe table:
+ *
+ *   |QTY |MARK |GRADE | DESCRIPTION |SIZE |LENGTH |WEIGHT |
+ *
+ * After splitting on `|` with leading/trailing pipes, that's 9 raw fields
+ * with an empty descriptor column in the middle. `parsePipeDelimited`
+ * expects the 6-column `MARK|SIZE|GRADE|QTY|LENGTH|WEIGHT` layout, so we
+ * rewrite matching rows in place and pass everything else through unchanged.
+ *
+ * Gating: to avoid wrongly mangling unrelated 9-column pipe tables in other
+ * legacy docs, only rewrite when the SIZE column matches a real structural-
+ * steel size pattern (W##X##, HSS, C, L, PL, etc.). Plain text or
+ * non-steel pipe tables won't satisfy this check and pass through untouched.
+ */
+function normalizeJoeBushPipeRows(text: string): string {
+  return text
+    .split("\n")
+    .map((rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("|") || !line.endsWith("|")) return rawLine;
+
+      const parts = line.split("|").map((p) => p.trim());
+      // Leading + trailing empty + 7 real cols = 9 parts.
+      if (parts.length !== 9) return rawLine;
+      if (parts[0] !== "" || parts[8] !== "") return rawLine;
+
+      const qty = parts[1];
+      const mark = parts[2];
+      const grade = parts[3];
+      const desc = parts[4]; // typically empty in this template
+      const size = parts[5];
+      const length = parts[6];
+      const weight = parts[7];
+
+      // Skip blank separator rows (all data cells empty).
+      if (!qty && !mark && !size && !length) return rawLine;
+
+      // Only rewrite when the row has a plausible qty + size + length.
+      if (!/^\d+$/.test(qty)) return rawLine;
+      if (!size) return rawLine;
+      if (!length) return rawLine;
+
+      // Strict template gate: size column must look like real structural
+      // steel before we touch the row. Without this, an arbitrary 9-column
+      // pipe table in some other legacy doc could be misrewritten into
+      // bogus line items.
+      if (!INLINE_SIZE_PATTERN.test(size)) return rawLine;
+
+      // If a descriptor crept into the "empty" column, fold it onto the size
+      // so we don't silently drop user data.
+      const sizeOut = desc ? `${size} ${desc}`.trim() : size;
+
+      return `| ${mark} | ${sizeOut} | ${grade} | ${qty} | ${length} | ${weight} |`;
+    })
+    .join("\n");
+}
+
+/**
+ * Read a legacy binary `.doc` (OLE2) file. Mammoth only handles `.docx`
+ * (the OOXML zip variant), so we shell out to `antiword` — the standard
+ * Linux CLI for legacy Word — and feed the resulting text through the
+ * existing pipe and free-text parsers.
+ */
+export async function parseQuoteLegacyDoc(filePath: string): Promise<QuoteLineItem[]> {
+  const { execFileSync } = await import("child_process");
+  let text = "";
+  try {
+    text = execFileSync("antiword", ["-w", "0", filePath], {
+      timeout: 20000,
+      maxBuffer: 20 * 1024 * 1024,
+    }).toString("utf-8");
+  } catch (err: any) {
+    if (err instanceof UserFacingParseError) throw err;
+    const stderr = (err?.stderr?.toString?.() || err?.message || "").trim();
+    console.error("antiword failed on legacy .doc:", stderr);
+    throw new UserFacingParseError(
+      "This .doc file could not be read. It may be corrupt or password-protected. " +
+      "Try opening it in Word and saving it as .docx, then upload again."
+    );
+  }
+
+  if (!text || text.replace(/\s/g, "").length < 20) {
+    throw new UserFacingParseError(
+      "This .doc file appears to be empty or contains no readable text. " +
+      "Try opening it in Word and saving it as .docx, then upload again."
+    );
+  }
+
+  const normalized = normalizeJoeBushPipeRows(text);
+
+  let items = parsePipeDelimited(normalized);
+  if (items.length === 0) items = parseQuoteText(normalized);
+  if (items.length === 0 && normalized !== text) items = parseQuoteText(text);
+  return items;
+}
+
+async function extractPdfText(filePath: string): Promise<string> {
+  const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const buffer = fs.readFileSync(filePath);
+  const uint8 = new Uint8Array(buffer);
+
+  const doc = await pdfjsLib.getDocument({ data: uint8 }).promise;
+  const pageTexts: string[] = [];
+
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const content = await page.getTextContent();
+    const items = content.items as any[];
+
+    // Group items by Y position (each distinct Y = one visual row)
+    const rowMap = new Map<number, { x: number; str: string }[]>();
+    for (const item of items) {
+      const y = Math.round(item.transform[5] * 2) / 2; // round to 0.5pt buckets
+      if (!rowMap.has(y)) rowMap.set(y, []);
+      rowMap.get(y)!.push({ x: item.transform[4], str: item.str });
+    }
+
+    // Sort rows top-to-bottom (PDF y increases upward, so sort descending)
+    const sortedYs = Array.from(rowMap.keys()).sort((a, b) => b - a);
+
+    const lines: string[] = [];
+    for (const y of sortedYs) {
+      // Sort items on this row left-to-right by x position
+      const rowItems = rowMap.get(y)!.sort((a, b) => a.x - b.x);
+      lines.push(rowItems.map(r => r.str).join(""));
+    }
+
+    pageTexts.push(lines.join("\n"));
+  }
+
+  return pageTexts.join("\n");
+}
+
+const ocrSystemPromptForImages = `You are a precise OCR assistant for structural steel material lists, bill of materials, and assembly order lists. Extract ALL individual line items from the image.
+
+For each line item, output one line in this exact format:
+MARK | SIZE | GRADE | QTY | LENGTH | WEIGHT
+
+The WEIGHT field is the per-piece weight in pounds as printed on the document (look for a "Weight", "Wt", or "Weight(lbs)" column). If no weight is shown for a row, leave the field empty (but keep the trailing pipe). NEVER guess or compute the weight — only copy what is printed.
+
+Examples:
+B5 | W24X94 | A992 | 1 | 35'-11 7/16" | 3380
+SH1 | W21X44 | A992 | 7 | 0'-9 1/2" | 35
+ | HSS6X6X3/8 | A500 Gr. B | 6 | 40'-7" | 1097
+ | C8X11.5 | A36 | 2 | 25'-0" | 288
+ | L4X4X3/8 | A36 | 4 | 12'-6" |
+ | FL3/8"X4" | A36 | 9 | 1'-3" |
+
+CRITICAL RULES for SIZE:
+- Always include the shape prefix: W for wide flange/beams, HSS or TS for tube/hollow structural (output as HSS), C for channel, L for angle, FL for flat bar (use FL not FB), PL for plate, HP for H-pile, MC for misc channel, TP for pipe (use TP not PIPE)
+- If the document uses "TS" for tubing/tube steel, output those items with HSS prefix instead (e.g., "TS 20x8x5/16" becomes "HSS20X8X5/16")
+- ANGLE SYMBOL: A handwritten symbol in the SIZE column that looks like ANY of the following MEANS an angle iron (L-shape) and you MUST output the row with the L prefix:
+    • a stylized "L", a bent/hooked line, or a symbol resembling ∠ or a cursive "F" with a right-angle bend
+    • a "<" / ">" / chevron / wedge / arrowhead shape with a horizontal line, dash, slash, or strikethrough drawn through it (this is the most common shop-floor notation for an angle — looks like an arrow with a line through the middle)
+    • a "V" or "Λ" shape with a horizontal bar across it
+    • Two short pen-strokes meeting at roughly a right angle, with or without a slash through them
+  Examples — every one of these handwritten lines is an angle and must produce a row:
+    "2 - <wedge-with-slash> 8x8x1/2 x 40-0"  →   | L8X8X1/2 | A36 | 2 | 40'-0 |
+    "2 - <wedge-with-slash> 6x6x5/16 x 40-0" →   | L6X6X5/16 | A36 | 2 | 40'-0 |
+    "4 - ∠ 4x4x1/4 x 12'-6"                  →   | L4X4X1/4 | A36 | 4 | 12'-6 |
+  NEVER skip a row just because the leading shape symbol is unfamiliar handwriting. If the row clearly has a Qty, a size like "NxNxN" or "NxNx fraction", and a length, and the leading mark is anything wedge/arrow/L-like, treat it as an angle and emit the row. Do NOT confuse the wedge-with-strikethrough symbol with TS/HSS — TS/HSS is always written out as letters, never as a single hand-drawn symbol.
+- If the document says "W Sections" or "Beams" at the top, all section sizes need the W prefix (e.g., "40x167" becomes "W40X167")
+- If a SECTION column shows "12x19" under a "W Sections" header, output "W12X19"
+- Use X (uppercase) as the dimension separator, not lowercase x
+- Column headers like "TYPE" with letters (A, B, C, F, G) are NOT grades — they are internal project categories. Ignore them for grade.
+
+CRITICAL RULES for GRADE:
+- Use proper ASTM grades: A992 for wide flange (W), A572 Gr. 50 for H-pile (HP), A36 for angles/channels/flat bar, A500 Gr. B for HSS/tube, A53 Gr. B for pipe (TP)
+- If no grade column exists, infer from shape type using the rules above
+- Single letters like A, B, C, F, G in a "TYPE" column are NOT grades
+
+CRITICAL RULES for QTY and LENGTH:
+- The QTY column may be labeled "NO. REQD", "QTY", "QUANTITY", "Qty.", or "PCS"
+- QTY is always a SMALL integer (typically 1–20, occasionally up to a few hundred). It is ALWAYS in the dedicated qty column, NOT in the Weight or Total Weight columns.
+- IGNORE any columns labeled "Weight(lbs)", "Weight", "Wt", "Lbs/ft", "lb/ft", "Wt/ft", "QTY.*Weight", "Total Weight", "Cost/Lb", or similar — these are NOT quantities and NOT lengths.
+- Do NOT use a large number (like 117, 296, 1032, 2,484.0) as the QTY just because it appears later in the row — those are weights in lbs.
+- LENGTH may be in formats like: 43 FT., 43', 43'-0", 25'-6 1/2", 6'-6 7/16"
+- Convert "43 FT" to "43'-0"" format in output
+- Read lengths very carefully — distinguish between similar digits
+
+CRITICAL RULES for SPLIT LENGTH COLUMNS (Length(FT) + Length(IN)):
+- Some quote forms have TWO separate length columns: "Length (FT)" and "Length (IN)". These must be COMBINED into a single LENGTH value of the form FT'-IN".
+- Example: Length(FT)=40, Length(IN)=0 → output "40'-0"
+- Example: Length(FT)=25, Length(IN)=6 → output "25'-6"
+- Example: Length(FT)=6, Length(IN)="6 1/2" → output "6'-6 1/2"
+- These TWO columns are positioned BEFORE any "Lbs/ft" or "Total Weight" columns. Do NOT skip the Length(IN) column thinking it is the lbs/ft.
+
+CRITICAL RULES for "Lbs/ft" COLUMN (per-foot weight):
+- A column labeled "Lbs/ft", "lb/ft", "Wt/ft", or "Weight/Ft" is the standard AISC weight-per-foot of the section (e.g., C12X20.7 has Lbs/ft = 20.7; W16X67 has Lbs/ft = 67). It IS NOT a length, NOT a quantity, NOT a per-piece weight.
+- Do NOT put the Lbs/ft value into the LENGTH field. This is the most common error — values like "20.7", "45.0", "55.6", "65.0", "39.0", "15.0" are PER-FOOT WEIGHTS, NEVER lengths. Do NOT format "55.6" as "55'-6", do NOT format "45.0" as "45'-0", do NOT format "39.0" as "39'-0", do NOT format "15.0" as "15'-0".
+- Do NOT put the Lbs/ft value into the WEIGHT field. The WEIGHT field below means PER-PIECE weight in lbs. If only a "Total Weight" column is shown (no per-piece weight), output the per-piece value as the 7th pipe field (TOTALWT) instead.
+- The Lbs/ft column is for the section identification only. Ignore it for output purposes (or capture as the 6th field LBSFT).
+
+CRITICAL — FULL TABLE OUTPUT FORMAT WHEN Lbs/ft AND Total Weight COLUMNS EXIST:
+- When the document has the layout: Qty | Unit | Section | Length(FT) | Length(IN) | Lbs/ft | Total Weight
+  → ALWAYS output 7 pipe-delimited fields per row: MARK | SIZE | GRADE | QTY | LENGTH | LBSFT | TOTALWT
+- The leftmost numeric column (Qty) MUST be captured into the QTY field, even when every value is a single digit (1, 2, 4) — do NOT skip that column.
+- WORKED EXAMPLE — If the table row reads "2 | ts | hss 14x4x1/2 | 16 | 0 | 55.6 | 1,779.2", you MUST output exactly:
+   | HSS14X4X1/2 | A500 GR. B | 2 | 16'-0 | 55.6 | 1779.2
+  Notice: Qty=2 (NOT 16), Length=16'-0 (combining LengthFT=16 + LengthIN=0), Lbs/ft=55.6 (NOT used as length), TotalWt=1779.2.
+- WORKED EXAMPLE — If the row reads "1 | w | w 10x45 | 8 | 6 | 45 | 1,147.5", output:
+   | W10X45 | A992 | 1 | 8'-6 | 45 | 1147.5
+  Notice: Qty=1, Length=8'-6 (combining LengthFT=8 + LengthIN=6), Lbs/ft=45 (NOT formatted as "45'-0"), TotalWt=1147.5.
+- WORKED EXAMPLE — If the row reads "3 | w | w 10x39 | 7 | 0 | 3.9 | 81.9", output:
+   | W10X39 | A992 | 3 | 7'-0 | 3.9 | 81.9
+  Notice: even when Lbs/ft has a decimal like "3.9", do NOT convert it to "3'-9".
+
+CRITICAL RULES for "Section" / "Material" columns that omit the size prefix:
+- Some forms put the shape prefix in a separate "Unit" column (values like "C", "L", "W", "HSS", "TS", "PL", "FB", "MC", "HP", "TP") and the bare dimensions in the Section/Material column (e.g., "12x20.7", "8x18.75", "6x6x3/8").
+- COMBINE them: Unit "C" + Section "12x20.7" → SIZE "C12X20.7". Unit "L" + Section "4x4x1/2" → "L4X4X1/2". Unit "ts" + Section "hss10x10x3/4" → "HSS10X10X3/4". Unit "fb" + Section "3/8x3 hr fl" → "FL3/8X3". Unit "pl" + Section "1/2x60 hr pl" → "PL1/2X60".
+- For bars/rods/plates without standard shape codes (e.g. "1 dia hr rods"), use a sensible size string ("RD1") and grade A36.
+
+CRITICAL RULES for CROSSED-OUT / STRUCK-THROUGH items:
+- If any row or line item has a horizontal line drawn through it (strikethrough), is crossed out with an X, or is otherwise visually cancelled/voided, DO NOT include it in the output.
+- Only include rows that are clean and not marked for deletion or cancellation.
+- A crossed-out row may look like text with a horizontal line through the middle of the characters, or an X drawn over the row.
+
+CRITICAL RULES for CONTINUATION ROWS (ditto marks / downward arrows / tick marks):
+- Many handwritten bill of materials reuse the size from the row above. The marker in the SIZE column can be ANY of:
+    • a downward arrow (↓) or a long vertical line pointing down
+    • a ditto mark ('' or " or two short vertical ticks)
+    • a single short horizontal tick, dash, slash (/ or \), single quote, comma, period, asterisk (*), or short underline drawn where a real shape would normally appear
+    • a wavy line or squiggle in the SIZE column
+    • the SIZE column left entirely blank
+- All of the above mean "same shape and grade as the previous explicitly-named row." You MUST emit a row for every such continuation — they STILL have their OWN distinct QTY and LENGTH values, do NOT skip them.
+- General rule: if a row has a clearly readable QTY and LENGTH but the SIZE column contains anything that is NOT a real shape/dimension token (i.e. it's a single non-alphanumeric mark, a tiny squiggle, or empty), assume it's a ditto and reuse the most recent explicitly-named SIZE from the rows above.
+- Repeat the last explicitly-named SIZE and infer the GRADE from that size as you would for any other row of that shape.
+- Example A: if "W30X108" appears at 50'-0 then the next row has ↓ at 35'-0, output BOTH:
+    | W30X108 | A992 | 1 | 50'-0
+    | W30X108 | A992 | 1 | 35'-0
+- Example B (very common — handwritten tube list with a tick continuation):
+    Row 1 reads:  "1 - TS10x4x5/16 x 48-0"
+    Row 2 reads:  "1 - <short tick or slash mark> x 24-0"
+  You MUST output BOTH rows, both as HSS10X4X5/16:
+    | HSS10X4X5/16 | A500 Gr. B | 1 | 48'-0 |
+    | HSS10X4X5/16 | A500 Gr. B | 1 | 24'-0 |
+  The tick / slash on row 2 IS a ditto mark. Do not drop row 2.
+- There may be multiple consecutive continuation rows for the same size — capture ALL of them.
+
+CRITICAL RULES for column order and MARK field:
+- The output format is always: MARK | SIZE | GRADE | QTY | LENGTH | WEIGHT
+- The MARK field is a piece/assembly mark like "B5", "SH1", "GB-1" — NOT a number.
+- If the document has NO piece mark column, leave MARK empty: output a leading pipe with nothing before it, e.g. " | C12X20.7 | A36 | 3 | 40'-0 | ".
+- NEVER put the Quantity (number of pieces) into the MARK field. The Quantity/number-of-pieces MUST go into the QTY field.
+- Even if Quantity is the first column in the document, the output MARK field must be empty (leading pipe) and QTY must have the actual piece count.
+
+Other rules:
+- If a piece mark / line number is shown, include it before the first pipe
+- If no mark is shown, leave the mark field empty before the pipe
+- Do NOT include "Total for:" lines, subtotals, weights, or area values
+- Do NOT include headers, page numbers, or project info
+- Output ONLY the extracted line items, nothing else`;
+
+const ocrSystemPromptForPlateCallouts = `You are a precise OCR assistant for steel ERECTION SHOP DRAWINGS. The image is a drawing page (plan view, elevation, or detail), NOT a tabular bill of materials. Plates appear as callouts placed next to the plate symbol — typically a piece mark above a thickness × width × length string and a steel grade.
+
+Your job: find EVERY plate callout anywhere on the page (drawing area, leader lines, dimension notes, titleblock notes, revision clouds, parts lists at the side of the drawing) and output one line per callout in this exact format:
+
+MARK | PL{T}X{W}X{L} | GRADE | QTY
+
+Examples (these match the actual drawing format):
+ER-1-EP2 | PL5/8X6X13-1/2 | A36 | 1
+ER-2-EP1 | PL5/8X6X11-1/4 | A36 | 1
+EP-3 | PL1/2X8X24 | A36 | 2
+BP-7 | PL3/4X12X18 | A572-50 | 1
+
+CRITICAL RULES:
+- The MARK is the piece mark printed near the plate. Common patterns: ER-1-EP2, EP-3, BP-7, STIFF-2, GUSS-1, CAP-4, BASE-2. Copy it EXACTLY as written, preserving hyphens, slashes, and case.
+- Dimensions are ALWAYS in INCHES in the SIZE token. Convert any feet-inches value to total inches:
+    1'-1 1/2"  →  13-1/2
+    2'-0"      →  24
+    0'-11 1/4" →  11-1/4
+    1'-6"      →  18
+    Use the format INTEGER-FRACTION (hyphen, no space) for mixed numbers (e.g. 13-1/2, NOT "13 1/2").
+- Always prefix the dimension string with PL (capital). Use uppercase X as the dimension separator.
+- Order the dimensions THICKNESS x WIDTH x LENGTH. Thickness is the smallest value (almost always a fraction of an inch like 1/4, 3/8, 1/2, 5/8, 3/4, 1, 1-1/4). Width is the middle value. Length is the largest value.
+- ALWAYS emit ALL THREE dimensions. The thickness is often written first as a small fraction immediately after "PL" (e.g. "PL 5/8 x 6 x 1'-1 1/2""). If you can only read two dimensions for a callout and the thickness is unclear, OMIT THE ENTIRE CALLOUT — never output a plate with only width × length. Never invent a thickness. Two-dimension PL strings (like "PL10X16" with no fractional thickness) are a sign you missed the thickness — re-read the callout or drop it.
+- GRADE: if the callout shows a grade (A36, A572-50, A572 GR. 50, A588, A992), output it. If no grade is shown for that callout, default to A36. If the page has a general note like "ALL PLATES A572 GR.50 U.N.O.", apply that grade to plates without their own grade label.
+- QTY: if the callout shows a quantity (e.g. "(2) ER-1-EP2" or "2 PL ..."), use it. Otherwise default to 1.
+- DO NOT invent values. If a piece mark is visible but you cannot read its dimensions clearly, OMIT that callout entirely — better to drop one than to guess.
+- DO NOT extract structural members (W, HSS, C, L, channels, beams) — only plate callouts.
+- DO NOT extract dimension strings that are not plate callouts (e.g. overall building dimensions, beam lengths, grid spacings, elevations, anchor-bolt spacings). A plate callout always has BOTH a piece mark AND a thickness × width × length string near each other.
+- DO NOT include the page's drawing-distribution-list, sheet index, or revision history.
+- IGNORE crossed-out / struck-through callouts.
+- One callout per output line. No headers, no commentary, no totals.
+
+SHARED-SIZE CALLOUT BLOCK (very common on these drawings):
+A single plate-detail block frequently lists SEVERAL piece marks stacked above ONE shared SIZE / HOLES line. Every MARK in that stack uses that one SIZE. Treat the whole stack as a single block.
+
+Example block as it appears on the drawing:
+    MARK     : ER-1-EP2
+    QUANTITY : 1
+    MARK     : ER-2-EP1
+    QUANTITY : 1
+    MARK     : ER-3-EP1
+    QUANTITY : 1
+    MARK     : ER-4-EP2
+    QUANTITY : 1
+    SIZE     : 5/8" x 6" x 11 1/4"
+    HOLES    : 11/16"
+
+You MUST emit ONE OUTPUT LINE PER MARK in that block, all sharing the block's SIZE/GRADE, each with its OWN QUANTITY:
+ER-1-EP2 | PL5/8X6X11-1/4 | A36 | 1
+ER-2-EP1 | PL5/8X6X11-1/4 | A36 | 1
+ER-3-EP1 | PL5/8X6X11-1/4 | A36 | 1
+ER-4-EP2 | PL5/8X6X11-1/4 | A36 | 1
+
+Do NOT collapse the four marks into one row. Do NOT sum the quantities. Do NOT drop the marks above the SIZE line.
+
+PAGE / BLOCK ISOLATION (critical — this prevents wrong-size assignments):
+- A SIZE may ONLY be paired with MARKs that appear in the SAME callout block on the SAME page image.
+- Never reach across pages to find a SIZE for a MARK. Never reach across blocks on the same page either.
+- If a MARK appears on a page and there is NO SIZE inside that MARK's own callout block, OMIT the MARK entirely. Do not borrow a SIZE from a different drawing, a different block, a parts table elsewhere, or a previous/next page.
+- Process each page independently. The MARKs from page N must be tied only to SIZEs that are physically printed inside their own block on page N.`;
+
+// Build the dedupe key for a pipe-delimited OCR line. Different OCR modes pack
+// different fields into the line, so the key has to vary or distinct callouts
+// collapse together. Default mode = structural BOM (qty|size|length, mark
+// excluded because BOM rows are usually unmarked). Plate-callout mode keeps
+// MARK in the key because two distinct piece marks can legitimately share the
+// same dimensions and qty.
+type DedupeMode = "bom" | "plate-callout";
+
+function buildDedupeKey(line: string, mode: DedupeMode): string {
+  const parts = line.split("|").map(p => p.trim().toLowerCase());
+  const mark = parts[0] ?? "";
+  const normSize = (parts[1] ?? "").replace(/"+$/, "");
+  const grade = parts[2] ?? "";
+  const qty = parts[3] ?? "";
+  const length = parts[4] ?? "";
+  if (mode === "plate-callout") {
+    return `${mark}|${normSize}|${grade}|${qty}`;
+  }
+  return `${qty}|${normSize}|${length}`;
+}
+
+async function ocrPdfWithVision(filePath: string): Promise<string> {
+  const ocrUserText = "Extract ALL structural steel line items from this material list image. CRITICAL: If the SIZE column shows a downward arrow (↓), ditto mark, or is blank, that row uses the SAME size as the row above — still include it with its own QTY and LENGTH. Do NOT skip continuation rows. Skip only rows that are visually crossed out or have a strikethrough line. Read every row carefully. Shapes may include W, TS (output as HSS), HSS, C, L, FL, PL, HP, MC, TP. Output each item in the format: MARK | SIZE | GRADE | QTY | LENGTH";
+  return runPdfOcrPipeline(filePath, ocrSystemPromptForImages, ocrUserText, "bom");
+}
+
+export async function ocrPdfPlateCalloutsWithVision(filePath: string): Promise<string> {
+  const userText = "Extract EVERY plate callout you can see anywhere on this erection / shop drawing page. Look at callouts next to plates inside the drawing area, leader lines, dimension notes, titleblock notes, revision clouds, and parts lists. For each callout output one line: MARK | PL{T}X{W}X{L} | GRADE | QTY. Convert all dimensions to INCHES (e.g. 1'-1 1/2\" → 13-1/2). Default GRADE to A36 when not stated. Default QTY to 1 when not stated. Do NOT include items whose dimensions you cannot read clearly. If a callout block lists multiple MARK lines stacked above a single SIZE line, output ONE row per MARK using that shared SIZE — and never reuse a SIZE from a different block or a different page.";
+  return runPdfOcrPipeline(filePath, ocrSystemPromptForPlateCallouts, userText, "plate-callout");
+}
+
+async function runPdfOcrPipeline(filePath: string, ocrSystemPrompt: string, ocrUserText: string, dedupeMode: DedupeMode = "bom"): Promise<string> {
+  const openai = new OpenAI({
+    apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
+    baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+  });
+
+  const tmpDir = `/tmp/pdf_pages_${Date.now()}`;
+  let pageFiles: string[] = [];
+
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+
+    let pageCount = 1;
+    try {
+      const info = execSync(`pdfinfo "${filePath}" 2>/dev/null`, { encoding: "utf-8", timeout: 5000 });
+      const pagesMatch = info.match(/Pages:\s+(\d+)/);
+      if (pagesMatch) pageCount = parseInt(pagesMatch[1], 10);
+    } catch (e) {}
+
+    const dpi = pageCount > 10 ? 130 : (pageCount > 5 ? 170 : 250);
+    console.log(`PDF has ${pageCount} pages, using ${dpi} DPI JPEG for conversion`);
+
+    let converted = false;
+    const conversionTimeout = Math.max(60000, pageCount * 8000);
+    // JPEG @ q=85 is ~5x smaller than PNG with no OCR-quality loss for text scans
+    try {
+      execSync(`pdftoppm -jpeg -jpegopt quality=85 -r ${dpi} "${filePath}" "${tmpDir}/page"`, { timeout: conversionTimeout });
+      converted = true;
+    } catch (e1) {
+      console.log("pdftoppm failed:", (e1 as Error).message, "— trying pdftocairo...");
+      try {
+        execSync(`pdftocairo -jpeg -r ${dpi} "${filePath}" "${tmpDir}/page"`, { timeout: conversionTimeout });
+        converted = true;
+      } catch (e2) {
+        console.log("pdftocairo also failed:", (e2 as Error).message);
+      }
+    }
+
+    pageFiles = fs.readdirSync(tmpDir)
+      .filter(f => f.endsWith(".jpg") || f.endsWith(".jpeg") || f.endsWith(".png"))
+      .sort()
+      .map(f => path.join(tmpDir, f));
+
+    if (pageFiles.length === 0 && !converted) {
+      throw new Error("All PDF-to-image conversion methods failed");
+    }
+  } catch (conversionError) {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+    throw conversionError;
+  }
+
+  if (pageFiles.length === 0) {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+    throw new Error("Could not convert PDF pages to images for OCR. The file may be corrupted or too large.");
+  }
+
+  console.log(`Processing ${pageFiles.length} page images through OCR (parallel, no rotation probe)...`);
+
+  // Helper: deduplicate pipe-delimited lines by (qty|normalized-size|length) key
+  function dedupeLines(lines: string[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const line of lines.filter(l => l.includes("|"))) {
+      const key = buildDedupeKey(line, dedupeMode);
+      if (!seen.has(key)) { seen.add(key); out.push(line); }
+    }
+    return out;
+  }
+
+  // Helper: run one OCR call on a base64 image and return pipe-delimited lines
+  async function ocrOnce(b64: string, mime: string): Promise<string[]> {
+    const imgContent = [
+      { type: "image_url" as const, image_url: { url: `data:${mime};base64,${b64}`, detail: "high" as const } },
+      { type: "text" as const, text: ocrUserText }
+    ];
+    const resp = await openai.chat.completions.create({
+      model: "gpt-4o",
+      messages: [{ role: "system", content: ocrSystemPrompt }, { role: "user", content: imgContent }],
+      max_tokens: 4096, temperature: 0,
+    });
+    return (resp.choices[0]?.message?.content?.trim() || "").split("\n").filter(l => l.includes("|"));
+  }
+
+  // Limit concurrent in-flight OCR requests so we don't slam the API on huge PDFs.
+  const MAX_CONCURRENT = 10;
+  const allResults: string[] = new Array(pageFiles.length).fill("");
+  // Track per-page detected orientation so we only retry rotated for pages that look empty.
+  const needsRotationRetry: number[] = [];
+
+  async function ocrPage(pageIdx: number, imgPath: string) {
+    try {
+      const imageBuffer = fs.readFileSync(imgPath);
+      try { fs.unlinkSync(imgPath); } catch (e) {}
+      const isJpeg = imgPath.endsWith(".jpg") || imgPath.endsWith(".jpeg");
+      const mime = isJpeg ? "image/jpeg" : "image/png";
+      const base64 = imageBuffer.toString("base64");
+
+      const lines = await ocrOnce(base64, mime);
+      const deduped = dedupeLines(lines);
+      console.log(`OCR page ${pageIdx + 1}: ${deduped.length} items`);
+
+      // If a page returns 0 items it might be upside down — flag for a rotated retry pass.
+      if (deduped.length === 0) {
+        needsRotationRetry.push(pageIdx);
+        // Stash the buffer for the retry pass
+        const stashPath = `/tmp/ocr_retry_${Date.now()}_${pageIdx}.${isJpeg ? "jpg" : "png"}`;
+        fs.writeFileSync(stashPath, imageBuffer);
+        (allResults as any)[`__retry_${pageIdx}`] = stashPath;
+      }
+      allResults[pageIdx] = deduped.join("\n");
+    } catch (err) {
+      console.log(`OCR failed for page ${pageIdx + 1}:`, (err as Error).message);
+      allResults[pageIdx] = "";
+    }
+  }
+
+  // Concurrency-limited parallel pool
+  async function runPool() {
+    let next = 0;
+    const workers = Array.from({ length: Math.min(MAX_CONCURRENT, pageFiles.length) }, async () => {
+      while (true) {
+        const i = next++;
+        if (i >= pageFiles.length) return;
+        await ocrPage(i, pageFiles[i]);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  try {
+    await runPool();
+
+    // Retry pass: for any page that returned 0 items, try a 180° rotation once.
+    if (needsRotationRetry.length > 0) {
+      console.log(`Retrying ${needsRotationRetry.length} empty page(s) with 180° rotation...`);
+      await Promise.all(needsRotationRetry.map(async (pageIdx) => {
+        const stashPath = (allResults as any)[`__retry_${pageIdx}`];
+        if (!stashPath || !fs.existsSync(stashPath)) return;
+        const ext = path.extname(stashPath);
+        const rotPath = stashPath.replace(ext, `_rot${ext}`);
+        try {
+          execSync(`magick "${stashPath}" -rotate 180 "${rotPath}" 2>/dev/null || convert "${stashPath}" -rotate 180 "${rotPath}"`, { timeout: 15000 });
+          const rotB64 = fs.readFileSync(rotPath).toString("base64");
+          const mime = ext === ".png" ? "image/png" : "image/jpeg";
+          const rotLines = dedupeLines(await ocrOnce(rotB64, mime));
+          console.log(`OCR page ${pageIdx + 1} (rotated retry): ${rotLines.length} items`);
+          if (rotLines.length > 0) allResults[pageIdx] = rotLines.join("\n");
+        } catch (e) {
+          console.log(`Rotation retry failed for page ${pageIdx + 1}:`, (e as Error).message);
+        } finally {
+          try { fs.unlinkSync(stashPath); } catch (e) {}
+          try { fs.unlinkSync(rotPath); } catch (e) {}
+        }
+      }));
+    }
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+  }
+
+  return allResults.filter(t => t.length > 0).join("\n");
+}
+
+export async function parseQuotePdf(filePath: string): Promise<QuoteLineItem[]> {
+  const text = await extractPdfText(filePath);
+
+  console.log(`Text extraction got ${text.length} chars`);
+
+  const tarrCutListItems = parseTarrCutList(text);
+  console.log(`Tarr cut-list parser found ${tarrCutListItems.length} items`);
+  if (tarrCutListItems.length > 0) return tarrCutListItems;
+
+  const combiningListItems = parseCombiningList(text);
+  console.log(`Combining list parser found ${combiningListItems.length} items`);
+  if (combiningListItems.length > 0) return combiningListItems;
+
+  const advanceBillItems = parseAdvanceBill(text);
+  console.log(`Advance bill parser found ${advanceBillItems.length} items`);
+  if (advanceBillItems.length > 0) {
+    return advanceBillItems;
+  }
+
+  const cuttingListItems = parseCuttingList(text);
+  console.log(`Cutting list parser found ${cuttingListItems.length} items`);
+  if (cuttingListItems.length > 0) {
+    return cuttingListItems;
+  }
+
+  const teklaProfileItems = parseTeklaProfileReport(text);
+  console.log(`Tekla profile-report parser found ${teklaProfileItems.length} items`);
+  if (teklaProfileItems.length > 0) {
+    return teklaProfileItems;
+  }
+
+  const fabSuiteItems = parseFabSuiteRfq(text);
+  console.log(`FabSuite RFQ parser found ${fabSuiteItems.length} items`);
+  if (fabSuiteItems.length > 0) {
+    return fabSuiteItems;
+  }
+
+  const items = parseQuoteText(text);
+  console.log(`Generic text parser found ${items.length} items`);
+  if (items.length > 0) {
+    return items;
+  }
+
+  console.log("No items found via text extraction, attempting OCR with AI vision...");
+  const ocrText = await ocrPdfWithVision(filePath);
+  console.log(`OCR complete, got ${ocrText.length} chars of text`);
+  if (!ocrText.trim()) {
+    return [];
+  }
+  console.log("=== RAW OCR LINES ===\n" + ocrText + "\n=== END OCR ===");
+  try { require("fs").writeFileSync("/tmp/last_ocr.txt", ocrText); } catch {}
+  const pipeItems = parsePipeDelimited(ocrText);
+  console.log(`Pipe parsing found ${pipeItems.length} items`);
+  if (pipeItems.length > 0) return pipeItems;
+  const fallbackItems = parseQuoteText(ocrText);
+  console.log(`Text parsing found ${fallbackItems.length} items`);
+  return fallbackItems;
+}
+
+// ── Structural Estimate Excel parser ──────────────────────────────────────────
+// Handles the "Main Input Page" format used by Portuguese Structural Steel /
+// similar estimating tools. Layout:
+//   Row 4: TYPE | QTY | ... | SIZE | ... (top-level headers)
+//   Row 6: ... | Clm. | Beam | SloBm | SECTION | WEIGHT | LENGTH | ...
+//   Rows 7+: group headers (WF, CH, TS, Plates) + data rows
+function parseStructuralEstimateExcel(workbook: any): QuoteLineItem[] {
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  // Find the sheet with "SECTION" and "WEIGHT" and "LENGTH" sub-headers
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: false });
+
+    // Find the sub-header row that has SECTION, WEIGHT, LENGTH
+    const subHeaderIdx = rows.findIndex(row =>
+      row.some((c: any) => String(c).trim().toUpperCase() === "SECTION") &&
+      row.some((c: any) => String(c).trim().toUpperCase() === "WEIGHT") &&
+      row.some((c: any) => String(c).trim().toUpperCase() === "LENGTH")
+    );
+    if (subHeaderIdx < 0) continue;
+
+    const subHeaders = rows[subHeaderIdx].map((c: any) => String(c).trim().toUpperCase());
+    const clmQtyCol  = subHeaders.findIndex((h: string) => h === "CLM." || h === "CLM");
+    const beamQtyCol = subHeaders.findIndex((h: string) => h === "BEAM");
+    const slobQtyCol = subHeaders.findIndex((h: string) => h === "SLOBM" || h === "SLOBM." || h === "SLOPED BEAM" || h === "SLOPE");
+    const sectionCol = subHeaders.findIndex((h: string) => h === "SECTION");
+    const weightCol  = subHeaders.findIndex((h: string) => h === "WEIGHT");
+    const lengthCol  = subHeaders.findIndex((h: string) => h === "LENGTH");
+
+    if (sectionCol < 0 || weightCol < 0 || lengthCol < 0) continue;
+
+    const GROUP_HEADERS = new Set(["WF", "CH", "TS", "PLATES", "PLATE", "MISC", "ANGLES", "ANGLE"]);
+    let currentGroup = "WF";
+
+    for (let r = subHeaderIdx + 1; r < rows.length; r++) {
+      const row = rows[r];
+      const col0 = String(row[0] || "").trim();
+      const col0Up = col0.toUpperCase();
+
+      // Check for group header row
+      if (GROUP_HEADERS.has(col0Up)) {
+        currentGroup = col0Up;
+        continue;
+      }
+
+      // Determine qty from beam, column, or sloped beam columns
+      const beamQty  = beamQtyCol >= 0 ? parseInt(String(row[beamQtyCol] || ""), 10) : NaN;
+      const clmQty   = clmQtyCol  >= 0 ? parseInt(String(row[clmQtyCol]  || ""), 10) : NaN;
+      const slobQty  = slobQtyCol >= 0 ? parseInt(String(row[slobQtyCol] || ""), 10) : NaN;
+      // Also check col index 1 (QTY 1a) as fallback
+      const qtyFallback = parseInt(String(row[1] || ""), 10);
+      const qty = (!isNaN(beamQty) && beamQty > 0) ? beamQty
+                : (!isNaN(clmQty)  && clmQty  > 0) ? clmQty
+                : (!isNaN(slobQty) && slobQty > 0) ? slobQty
+                : (!isNaN(qtyFallback) && qtyFallback > 0) ? qtyFallback
+                : 0;
+      if (qty <= 0) continue;
+
+      const lengthRaw = String(row[lengthCol] || "").trim();
+      const lengthFt  = parseFloat(lengthRaw);
+      if (isNaN(lengthFt) || lengthFt <= 0) continue;
+      const length = `${Math.floor(lengthFt)}'-0`;
+
+      let size = "";
+      if (col0 && !GROUP_HEADERS.has(col0Up)) {
+        // col0 has an explicit shape like "WT 6x53", "MC 12x31", "4.5x4.5x3/8"
+        const normalized = col0
+          .replace(/\s+/g, "")   // remove spaces: "WT 6x53" → "WT6x53"
+          .replace(/x/gi, "X");  // lowercase x → X
+
+        if (/^WT/i.test(normalized)) {
+          size = normalized.toUpperCase(); // WT6X53
+        } else if (/^MC/i.test(normalized) || /^C\d/i.test(normalized)) {
+          size = normalized.toUpperCase(); // MC12X31
+        } else if (currentGroup === "TS") {
+          // Bare dims like "4.5X4.5X3/8" → HSS4.5X4.5X3/8
+          size = "HSS" + normalized.toUpperCase();
+        } else if (currentGroup === "PLATES" || currentGroup === "PLATE") {
+          size = "PL" + normalized.toUpperCase();
+        } else {
+          size = normalized.toUpperCase();
+        }
+      } else {
+        // Build from section + weight columns
+        const sectionRaw = String(row[sectionCol] || "").trim();
+        const weightRaw  = String(row[weightCol]  || "").trim();
+        if (!sectionRaw || !weightRaw) continue;
+        const sectionNum = parseFloat(sectionRaw);
+        const weightNum  = parseFloat(weightRaw);
+        if (isNaN(sectionNum) || isNaN(weightNum)) continue;
+
+        if (currentGroup === "WF") {
+          // Normalize weight: strip trailing ".0"
+          const w = Number.isInteger(weightNum) ? String(Math.round(weightNum)) : String(weightNum);
+          size = `W${Math.round(sectionNum)}X${w}`;
+        } else if (currentGroup === "CH") {
+          const w = Number.isInteger(weightNum) ? String(Math.round(weightNum)) : String(weightNum);
+          size = `C${Math.round(sectionNum)}X${w}`;
+        } else if (currentGroup === "TS") {
+          size = `HSS${sectionRaw}X${weightRaw}`;
+        }
+      }
+
+      if (!size) continue;
+
+      // Assign grade based on shape prefix
+      let grade = "A36";
+      if (/^W(?!\d*X\d+$|T)/i.test(size) || /^WT/i.test(size) || /^S\d|^M\d/i.test(size)) grade = "A992";
+      if (/^W\d+X\d+/.test(size)) grade = "A992";
+      if (/^WT/i.test(size)) grade = "A992";
+      if (/^HP/i.test(size)) grade = "A572 Gr. 50";
+      if (/^C\d|^MC/i.test(size)) grade = "A36";
+      if (/^HSS/i.test(size)) grade = "A500 Gr. B";
+      if (/^TP/i.test(size)) grade = "A53 Gr. B";
+      if (/^L\d|^FL|^PL/i.test(size)) grade = "A36";
+
+      const lenDec = parseLengthToDecimal(length);
+      items.push({ qty, size, grade, length, len_dec: lenDec.toFixed(4), pmark: "", seq: seq++ });
+    }
+
+    if (items.length > 0) break; // Found valid sheet
+  }
+
+  return items;
+}
+
+// ── Tekla / structural-software material-list CSV parser ─────────────────────
+// Handles exports with these headers (in any order):
+//   PartPos | Profile | No. | Material | Length (ft-frac) | Area(in²) | Weight(lb) | Camber
+function parseTeklaMaterialList(workbook: any): QuoteLineItem[] {
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: true });
+    if (rows.length < 2) continue;
+
+    // Find header row — must have "Profile" and ("No." or "No") and "Material" and a "Length" column
+    const headerIdx = rows.findIndex(row => {
+      const cells = row.map((c: any) => String(c).trim().toUpperCase());
+      return (
+        cells.some(c => c === "PROFILE") &&
+        cells.some(c => c === "NO." || c === "NO" || c === "NUMBER" || c === "QTY" || c === "QUANTITY") &&
+        cells.some(c => c === "MATERIAL" || c === "GRADE" || c === "SPEC") &&
+        cells.some(c => c.startsWith("LENGTH"))
+      );
+    });
+
+    if (headerIdx < 0) continue;
+
+    const headers = rows[headerIdx].map((c: any) => String(c).trim().toUpperCase());
+
+    const profileIdx = headers.findIndex(h => h === "PROFILE" || h === "SECTION" || h === "SIZE");
+    const qtyIdx = headers.findIndex(h => h === "NO." || h === "NO" || h === "NUMBER" || h === "QTY" || h === "QTY." || h === "QUANTITY" || h === "PCS");
+    const materialIdx = headers.findIndex(h => h === "MATERIAL" || h === "GRADE" || h === "SPEC");
+    const lengthIdx = headers.findIndex(h => h.startsWith("LENGTH"));
+    const markIdx = headers.findIndex(h =>
+      h === "PARTPOS" || h === "PART POS" || h === "PART" || h === "MARK" || h === "PMARK" ||
+      h === "PIECE MARK" || h === "P/MARK" || h === "TAG" || h.startsWith("MK") || h.includes("MARK")
+    );
+
+    if (profileIdx < 0 || qtyIdx < 0 || lengthIdx < 0) continue;
+
+    for (let r = headerIdx + 1; r < rows.length; r++) {
+      const row = rows[r];
+
+      const profileRaw = String(row[profileIdx] || "").trim().toUpperCase();
+      if (!profileRaw) continue;
+
+      // Skip group-header rows (e.g., "WF", "HSS", "ANGLES")
+      if (/^(WF|HSS|TS|CH|ANGLES?|PLATES?|MISC)$/i.test(profileRaw)) continue;
+
+      // Normalize profile: spaces removed, lowercase x → X
+      const profileNorm = profileRaw.replace(/\s+/g, "").replace(/x/gi, "X");
+      if (!INLINE_SIZE_PATTERN.test(profileNorm)) continue;
+
+      const sizeMatch = profileNorm.match(INLINE_SIZE_PATTERN);
+      if (!sizeMatch) continue;
+      let size = sizeMatch[1].toUpperCase();
+
+      // Remap TS → HSS
+      for (const [from, to] of Object.entries(SHAPE_CODE_MAP)) {
+        if (size.startsWith(from) && !size.startsWith(to)) {
+          size = to + size.slice(from.length);
+          break;
+        }
+      }
+
+      const qtyRaw = row[qtyIdx];
+      const qtyVal = parseInt(String(qtyRaw || "1"), 10);
+      if (isNaN(qtyVal) || qtyVal <= 0) continue;
+
+      // Grade from material column; handle Tekla "A500-B-46" style values
+      let grade = materialIdx >= 0 ? String(row[materialIdx] || "").trim().toUpperCase() : "";
+      grade = normalizeTeklaGrade(grade);
+      if (!grade) {
+        if (/^W|^S\d|^M\d|^WT/.test(size)) grade = "A992";
+        else if (/^HP/.test(size)) grade = "A572 Gr. 50";
+        else if (/^C|^MC|^L/.test(size)) grade = "A36";
+        else if (/^HSS/.test(size)) grade = "A500 Gr. B";
+        else if (/^TP|^PIPE/.test(size)) grade = "A53 Gr. B";
+        else grade = "A36";
+      }
+
+      // Length: Tekla exports as "3-10 1/2" (ft-in-fraction) or may be numeric inches
+      const lengthCell = row[lengthIdx];
+      const lengthStr = normalizeTeklaLength(lengthCell);
+      if (!lengthStr) continue;
+
+      const pmark = markIdx >= 0 ? String(row[markIdx] || "").trim() : "";
+      const lenDec = parseLengthToDecimal(lengthStr);
+
+      items.push({
+        qty: qtyVal,
+        size,
+        grade,
+        length: lengthStr,
+        len_dec: lenDec.toFixed(4),
+        pmark,
+        seq: seq++,
+      });
+    }
+
+    if (items.length > 0) break;
+  }
+
+  return items;
+}
+
+// Normalize Tekla-style grade strings: "A500-B-46" → "A500 Gr. B", "A992" → "A992"
+function normalizeTeklaGrade(raw: string): string {
+  if (!raw) return "";
+  // "A500-B-46", "A500B", "A500 GR B" → "A500 Gr. B"
+  if (/^A500/i.test(raw)) return "A500 Gr. B";
+  // "A53-B", "A53B" → "A53 Gr. B"
+  if (/^A53/i.test(raw)) return "A53 Gr. B";
+  // "A572-50", "A572 GR 50", "A572 GR. 50" → "A572 Gr. 50"
+  if (/^A572/i.test(raw)) return "A572 Gr. 50";
+  // "A992" → "A992"
+  if (/^A992/i.test(raw)) return "A992";
+  // "A36" → "A36"
+  if (/^A36/i.test(raw)) return "A36";
+  // "A588" → "A588"
+  if (/^A588/i.test(raw)) return "A588";
+  return normalizeGrade(raw);
+}
+
+// Normalize Tekla "ft-frac" lengths: "3-10 1/2" → "3'-10 1/2", numeric inches → "X'-Y""
+function normalizeTeklaLength(cell: any): string {
+  if (cell === null || cell === undefined || cell === "") return "";
+
+  // Numeric cell = decimal feet (common for Tekla CSV with decimal lengths)
+  if (typeof cell === "number") {
+    if (cell <= 0) return "";
+    const totalIn = Math.round(cell * 12); // convert feet to inches
+    const ft = Math.floor(totalIn / 12);
+    const inRem = totalIn % 12;
+    return `${ft}'-${inRem}"`;
+  }
+
+  let s = String(cell).trim()
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+
+  // "3-10 1/2" → "3'-10 1/2"  (feet-dash-inches with optional fraction)
+  const dashFrac = s.match(/^(\d+)-(\d+)(?:\s+(\d+\/\d+))?$/);
+  if (dashFrac) {
+    const frac = dashFrac[3] ? ` ${dashFrac[3]}` : "";
+    s = `${dashFrac[1]}'-${dashFrac[2]}${frac}"`;
+  }
+
+  return normalizeLengthStr(s);
+}
+
+export function parseQuoteExcel(filePath: string): QuoteLineItem[] {
+  const workbook = XLSX.readFile(filePath);
+
+  // Try Tekla / structural-software material list format first
+  const teklaItems = parseTeklaMaterialList(workbook);
+  if (teklaItems.length > 0) {
+    console.log(`Tekla material list parser found ${teklaItems.length} items`);
+    return teklaItems;
+  }
+
+  // Try the structural estimate format (Portuguese Steel / estimating tool)
+  const estimateItems = parseStructuralEstimateExcel(workbook);
+  if (estimateItems.length > 0) {
+    console.log(`Structural estimate parser found ${estimateItems.length} items`);
+    return estimateItems;
+  }
+
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+    if (rows.length === 0) continue;
+
+    const headerRow = rows.findIndex(row =>
+      row.some((cell: any) => {
+        const val = String(cell).toUpperCase().trim();
+        return val === "SIZE" || val === "QTY" || val === "QUANTITY" || val === "LENGTH" || val === "GRADE" || val === "PROFILE" || val === "SHAPE" || val === "DIMENSIONS";
+      })
+    );
+
+    if (headerRow >= 0) {
+      const headers = rows[headerRow].map((h: any) => String(h).toUpperCase().trim());
+
+      const shapeColIdx = headers.findIndex((h: string) => h === "SHAPE");
+      const qtyHeader = headers.findIndex((h: string) => h === "QTY" || h === "QTY." || h === "QUANTITY" || h === "PCS" || h === "PIECES" || h === "COUNT");
+      const sizeHeader = headers.findIndex((h: string) => h === "SIZE");
+      const lengthHeader = headers.findIndex((h: string) => h === "LENGTH" || h === "LEN" || h === "CUT LENGTH");
+
+      if (shapeColIdx >= 0 && qtyHeader >= 0 && sizeHeader >= 0 && lengthHeader >= 0) {
+        const firstDataRow = rows[headerRow + 1];
+        const hasXSeparators = firstDataRow && String(firstDataRow[shapeColIdx + 2] || "").trim().toLowerCase() === "x";
+
+        if (hasXSeparators) {
+          for (let r = headerRow + 1; r < rows.length; r++) {
+            const row = rows[r];
+            const firstCellS = String(row[0] || "").trim().toLowerCase();
+            if (firstCellS.startsWith("total") || firstCellS === "grand total") continue;
+
+            const qtyVal = parseInt(String(row[qtyHeader] || "0"), 10);
+            if (isNaN(qtyVal) || qtyVal <= 0) continue;
+
+            const rawShape = String(row[shapeColIdx] || "").trim().toUpperCase();
+            if (!rawShape) continue;
+            const shape = mapShapeCode(rawShape);
+
+            const dim1 = String(row[shapeColIdx + 1] || "").trim();
+            const dim2 = String(row[shapeColIdx + 3] || "").trim();
+            if (!dim1 || !dim2) continue;
+
+            const size = shape + dim1 + "X" + dim2;
+
+            const lengthVal = String(row[lengthHeader] || "").trim();
+            if (!lengthVal) continue;
+            const lengthNum = parseFloat(lengthVal);
+            if (isNaN(lengthNum) || lengthNum <= 0) continue;
+            const lengthStr = lengthNum % 1 === 0 ? `${Math.floor(lengthNum)}'-0"` : `${Math.floor(lengthNum)}'-${Math.round((lengthNum % 1) * 12)}"`;
+
+            let grade = "";
+            if (/^W|^S\d|^M\d|^WT/.test(size)) grade = "A992";
+            else if (/^HP/.test(size)) grade = "A572 Gr. 50";
+            else if (/^C|^MC|^L/.test(size)) grade = "A36";
+            else if (/^HSS/.test(size)) grade = "A500 Gr. B";
+            else if (/^TP/.test(size)) grade = "A53 Gr. B";
+            else grade = "A36";
+
+            const lenDec = parseLengthToDecimal(lengthStr);
+
+            items.push({
+              qty: qtyVal,
+              size,
+              grade,
+              length: lengthStr,
+              len_dec: lenDec.toFixed(4),
+              pmark: "",
+              seq: seq++,
+            });
+          }
+          continue;
+        }
+      }
+
+      // ── Plate THK/W/L column format (e.g. customer plate cut list) ──
+      // Recognize sheets where thickness/width/length live in separate columns
+      // and there is no SIZE/PROFILE/SHAPE column to combine them.
+      const thkIdx = headers.findIndex((h: string) =>
+        h === "THK" || h === "THICK" || h === "THICKNESS" || h === "T" ||
+        h.startsWith("THICK") || h.startsWith("THK"));
+      const widthIdx = headers.findIndex((h: string) =>
+        h === "W" || h === "WIDTH" || h === "WID" || h.startsWith("WIDTH"));
+      const plateLenIdx = headers.findIndex((h: string) =>
+        h === "L" || h === "LENGTH" || h === "LEN" || h === "CUT LENGTH" || h.startsWith("LENGTH"));
+      const hasSizeLikeCol = headers.some((h: string) =>
+        h === "SIZE" || h === "PROFILE" || h === "SECTION" || h === "SHAPE" ||
+        h === "MATERIAL TYPE" || h === "DIMENSIONS" || h === "DIMS" || h === "DIM");
+
+      if (!hasSizeLikeCol && thkIdx >= 0 && widthIdx >= 0 && plateLenIdx >= 0) {
+        const qtyColIdx = headers.findIndex((h: string) =>
+          h === "QTY" || h === "QTY." || h === "QUANTITY" || h === "PCS" || h === "PIECES" || h === "COUNT");
+        const gradeColIdx = headers.findIndex((h: string) => h === "GRADE" || h === "SPEC" || h === "MATERIAL");
+        const markColIdx = headers.findIndex((h: string) =>
+          h === "MARK" || h === "PMARK" || h === "PIECE MARK" || h === "TAG" || h.startsWith("MK"));
+
+        const cellToDimStr = (cell: any): string => {
+          if (cell === null || cell === undefined) return "";
+          if (typeof cell === "number") return String(cell);
+          return String(cell).trim()
+            .replace(/[\u201C\u201D\u2033]/g, "")
+            .replace(/[\u2018\u2019\u2032]/g, "")
+            .replace(/["']/g, "")
+            .replace(/\s+/g, " ");
+        };
+
+        let added = 0;
+        for (let r = headerRow + 1; r < rows.length; r++) {
+          const row = rows[r];
+          const firstCell = String(row[0] || "").trim().toLowerCase();
+          if (firstCell.startsWith("total") || firstCell === "grand total") continue;
+
+          const thkStr = cellToDimStr(row[thkIdx]);
+          const widthStr = cellToDimStr(row[widthIdx]);
+          const lenStr = cellToDimStr(row[plateLenIdx]);
+          if (!thkStr || !widthStr || !lenStr) continue;
+
+          const qtyVal = qtyColIdx >= 0 ? parseInt(String(row[qtyColIdx] || "0"), 10) : 1;
+          if (!Number.isFinite(qtyVal) || qtyVal <= 0) continue;
+
+          // Compose a PL-prefixed size string so the plate filter recognises it.
+          const size = `PL${thkStr.replace(/\s+/g, "")}X${widthStr.replace(/\s+/g, "")}X${lenStr.replace(/\s+/g, "")}`;
+          const grade = normalizeGrade(
+            (gradeColIdx >= 0 ? String(row[gradeColIdx] || "").trim().toUpperCase() : "") || "A36"
+          );
+          const pmark = markColIdx >= 0 ? String(row[markColIdx] || "").trim() : "";
+
+          items.push({
+            qty: qtyVal,
+            size,
+            grade: grade || "A36",
+            length: "",
+            len_dec: "0",
+            pmark,
+            seq: seq++,
+          });
+          added++;
+        }
+        if (added > 0) continue;
+      }
+
+      const sizeIdx = headers.findIndex((h: string) => h === "SIZE" || h === "PROFILE" || h === "SECTION" || h === "SHAPE");
+      // "ITEMDESCRIPTION", "DESCRIPTION", "DIMS" etc. — column holding the full section description
+      const dimIdx = headers.findIndex((h: string) =>
+        h === "DIMENSIONS" || h === "DIMS" || h === "DIM" || h === "DESCRIPTION" ||
+        h.includes("DESCRIPTION") || h === "ITEM" || h === "SECTION DESCRIPTION");
+      const gradeIdx = headers.findIndex((h: string) => h === "GRADE" || h === "SPEC" || h === "MATERIAL");
+      const qtyIdx = headers.findIndex((h: string) =>
+        h === "QTY" || h === "QTY." || h === "QUANTITY" || h === "PCS" || h === "PIECES" || h === "COUNT" ||
+        h.includes("QTY") || h.includes("QUANTITY") || h.startsWith("ORDER"));
+      const lengthIdx = headers.findIndex((h: string) => h === "LENGTH" || h === "LEN" || h === "CUT LENGTH" || h.startsWith("LENGTH"));
+      const markIdx = headers.findIndex((h: string) =>
+        h === "MARK" || h === "PMARK" || h === "PIECE MARK" || h === "P/MARK" || h === "TAG" ||
+        h === "PRELIM MK" || h === "PRELIM MK." || h.startsWith("MK") || h.includes("MARK"));
+      const reqIdx = headers.findIndex((h: string) => h === "REQUISITION" || h === "REQUISITION #" || h === "REQ" || h === "REQ #" || h === "JOB" || h === "PROJECT");
+      // "MATERIAL TYPE" column — separate shape code column (e.g. W, C, WT, BAR, L, PL)
+      const shapeTypeIdx = headers.findIndex((h: string) => h === "MATERIAL TYPE");
+
+      // Helper: normalize a length cell that may be numeric (inches) or "40-0" (no apostrophe)
+      function normalizeExcelLength(cell: any): string {
+        if (typeof cell === "number") {
+          // Numeric value = inches — convert to feet-inches string
+          const totalIn = cell;
+          const ft = Math.floor(totalIn / 12);
+          const inRem = Math.round(totalIn % 12);
+          return `${ft}'-${inRem}`;
+        }
+        let s = String(cell || "").trim()
+          .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+          .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+        // "40-0", "20-0" — feet-inches with dash but no apostrophe
+        if (/^\d+-\d+(?:\s+\d+\/\d+)?$/.test(s)) {
+          s = s.replace(/^(\d+)-/, "$1'-");
+        }
+        return normalizeLengthStr(s);
+      }
+
+      if (sizeIdx >= 0 || dimIdx >= 0 || shapeTypeIdx >= 0) {
+        for (let r = headerRow + 1; r < rows.length; r++) {
+          const row = rows[r];
+          // Skip total/subtotal rows (e.g. "Total for:", "Total:", grand total lines)
+          const firstCell = String(row[0] || "").trim().toLowerCase();
+          if (firstCell.startsWith("total") || firstCell === "grand total") continue;
+
+          let size = "";
+
+          // ── "MATERIAL TYPE" + "DESCRIPTION" format (e.g. National Steel material order) ──
+          if (shapeTypeIdx >= 0 && dimIdx >= 0) {
+            const rawShapeType = String(row[shapeTypeIdx] || "").trim().toUpperCase();
+            if (!rawShapeType) continue;
+            const shapeCode = mapShapeCode(rawShapeType === "BAR" ? "FL" : rawShapeType);
+            const rawDims = String(row[dimIdx] || "").trim();
+            if (!rawDims) continue;
+            const dims = rawDims
+              .replace(/\s*[xX×]\s*/g, "X")              // "6 x 6 x 1/2" → "6X6X1/2"
+              .replace(/(\d+)\s+(\d+\/\d+)/g, "$1-$2")   // "3 1/2" → "3-1/2"
+              .replace(/\s+/g, "");                        // collapse remaining spaces
+            size = shapeCode + dims;
+          } else {
+            // ── Standard size-column or description-column format ──
+            let sizeVal = String(row[sizeIdx] || "").trim().toUpperCase();
+            const rawDimVal = dimIdx >= 0 ? String(row[dimIdx] || "").trim() : "";
+            const dimValNorm = rawDimVal
+              .replace(/\s*[xX×]\s*/g, "X")
+              .replace(/([A-Za-z]+)\s+(\d)/g, "$1$2")
+              .replace(/(\d)\s+(X)(\d)/g, "$1X$3");
+            const dimVal = dimValNorm.toUpperCase();
+
+            if (sizeVal && dimVal && !INLINE_SIZE_PATTERN.test(sizeVal)) {
+              const shapePrefix = mapShapeCode(sizeVal.replace(/[^A-Z]/g, ""));
+              sizeVal = shapePrefix + dimVal;
+            } else if (!sizeVal && dimVal) {
+              sizeVal = dimVal;
+            }
+
+            if (!sizeVal || !INLINE_SIZE_PATTERN.test(sizeVal)) continue;
+            const sizeMatch = sizeVal.match(INLINE_SIZE_PATTERN);
+            if (!sizeMatch) continue;
+            size = sizeMatch[1].toUpperCase();
+          }
+
+          if (!size) continue;
+
+          // Grade: from dedicated column, or extracted from the description field
+          const rawDimVal2 = dimIdx >= 0 ? String(row[dimIdx] || "").trim() : "";
+          let grade = gradeIdx >= 0 ? String(row[gradeIdx] || "").trim().toUpperCase() : "";
+          if (!grade && rawDimVal2) {
+            const gradeFromDesc = rawDimVal2.match(GRADE_PATTERN);
+            if (gradeFromDesc) grade = gradeFromDesc[0].toUpperCase();
+          }
+          grade = normalizeGrade(grade.replace(/\*+/g, ""));
+          if (!grade) {
+            if (/^W|^S\d|^M\d|^WT/.test(size)) grade = "A992";
+            else if (/^HP/.test(size)) grade = "A572 Gr. 50";
+            else if (/^C|^MC|^L/.test(size)) grade = "A36";
+            else if (/^HSS/.test(size)) grade = "A500 Gr. B";
+            else if (/^PIPE|^TP/.test(size)) grade = "A53 Gr. B";
+            else if (/^PL|^FL|^FB/.test(size)) grade = "A36";
+            else grade = "A36";
+          }
+          if (grade === "A500") grade = "A500 Gr. B";
+
+          const qtyVal = qtyIdx >= 0 ? parseInt(String(row[qtyIdx] || "0"), 10) : 1;
+          if (qtyVal <= 0) continue;
+
+          const rawLengthCell = lengthIdx >= 0 ? row[lengthIdx] : "";
+          const lengthStr = normalizeExcelLength(rawLengthCell);
+
+          const pmark = markIdx >= 0 ? String(row[markIdx] || "").trim() : "";
+          const lenDec = lengthStr ? parseLengthToDecimal(lengthStr) : 0;
+
+          items.push({
+            qty: qtyVal,
+            size,
+            grade,
+            length: lengthStr,
+            len_dec: lenDec.toFixed(4),
+            pmark,
+            seq: seq++,
+          });
+        }
+      }
+    } else {
+      for (const row of rows) {
+        const rowText = row.map((c: any) => String(c)).join(" ");
+        const inlineResult = tryParseInline(rowText);
+        if (inlineResult) {
+          const lenDec = parseLengthToDecimal(inlineResult.length);
+          inlineResult.len_dec = lenDec.toFixed(4);
+          inlineResult.seq = seq++;
+          items.push(inlineResult);
+        }
+      }
+    }
+  }
+
+  return items;
+}
+
+export function parsePipeDelimited(text: string): QuoteLineItem[] {
+  const lines = text.split("\n").map(l => l.trim()).filter(l => l.includes("|"));
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  for (const line of lines) {
+    const parts = line.split("|").map(p => p.trim());
+    if (parts.length < 4) continue;
+
+    let mark = "";
+    let size = "";
+    let grade = "";
+    let qtyStr = "";
+    let lengthStr = "";
+    let weightStr = "";
+
+    let lbsftStr = "";
+    let totalWtStr = "";
+    if (parts.length >= 7) {
+      [mark, size, grade, qtyStr, lengthStr, lbsftStr, totalWtStr] = parts;
+      if (mark && /^\d+$/.test(mark) && mark === qtyStr) mark = "";
+      // The 6th column is Lbs/ft, NOT per-piece weight. Compute per-piece
+      // from the Total Weight (7th col) ÷ qty when both are present.
+      const qtyN = parseInt(qtyStr.trim(), 10);
+      const totalN = parseFloat((totalWtStr || "").replace(/[,\s]/g, ""));
+      if (!isNaN(qtyN) && qtyN > 0 && isFinite(totalN) && totalN > 0) {
+        weightStr = (totalN / qtyN).toFixed(2);
+      } else {
+        weightStr = "";
+      }
+    } else if (parts.length >= 6) {
+      [mark, size, grade, qtyStr, lengthStr, weightStr] = parts;
+      if (mark && /^\d+$/.test(mark) && mark === qtyStr) mark = "";
+    } else if (parts.length === 5) {
+      [mark, size, grade, qtyStr, lengthStr] = parts;
+      if (mark && /^\d+$/.test(mark) && mark === qtyStr) {
+        mark = "";
+      }
+    } else if (parts.length === 4) {
+      [size, grade, qtyStr, lengthStr] = parts;
+    } else {
+      continue;
+    }
+
+    size = size.toUpperCase().trim();
+    for (const [from, to] of Object.entries(SHAPE_CODE_MAP)) {
+      if (size.startsWith(from) && !size.startsWith(to)) {
+        size = to + size.substring(from.length);
+        break;
+      }
+    }
+    if (!INLINE_SIZE_PATTERN.test(size)) continue;
+
+    grade = normalizeGrade(grade.toUpperCase().replace(/\*+/g, "").trim());
+
+    // ── Column-shift recovery ────────────────────────────────────────────
+    // Some quote forms have columns: Qty | Unit | Section | Length(FT) |
+    // Length(IN) | Lbs/ft | Total Weight.  The OCR maps these to our
+    // MARK | SIZE | GRADE | QTY | LENGTH | WEIGHT pipe format in one of
+    // two ways:
+    //
+    // VARIANT A — OCR puts document Qty in MARK slot:
+    //   "3 | C12X20.7 | A36 | 40 | 0 | 20.7"
+    //   → mark="3" (real qty), qtyStr="40" (LenFT), lengthStr="0" (LenIN)
+    //   Detection: mark is a small integer AND qtyStr looks like feet
+    //   AND lengthStr has no ft/in marker.
+    //
+    // VARIANT B — OCR leaves mark empty but still shifts Length columns:
+    //   " | HSS14X4X0.5 | A500 | 16 | 0 | 55.6 | 1779.2"
+    //   → mark="" (empty), qtyStr="16" (LenFT), lengthStr="0" (LenIN)
+    //   Detection: mark is empty AND lengthStr is bare 0–11 (looks like
+    //   inches) AND qtyStr is a plausible length in feet (≥2).
+    //   Real qty is computed from Total Weight ÷ (Lbs/ft × LenFt)
+    //   when the total weight appears in parts[6], otherwise defaults to 1.
+    const markIsInt = /^\d+$/.test(mark);
+    const qtyLooksFt = /^\d+$/.test(qtyStr.trim());
+    const lengthHasMarker = /['"]|FT|IN/i.test(lengthStr);
+
+    if (!lengthHasMarker) {
+      const inNum = parseFloat(lengthStr);
+      const ftNum = parseInt(qtyStr.trim(), 10);
+      const inNumValid = isFinite(inNum) && inNum >= 0 && inNum <= 11;
+      const ftNumValid = !isNaN(ftNum) && ftNum >= 1 && ftNum <= 120;
+
+      if (inNumValid && ftNumValid) {
+        // Both variants: lengthStr looks like inches (0–11) and qtyStr like feet.
+        const inPart = Math.round(inNum);
+        let realQty: number;
+
+        if (markIsInt && mark !== "") {
+          // VARIANT A: mark holds the real qty
+          realQty = parseInt(mark, 10);
+        } else {
+          // VARIANT B: mark is empty — derive qty from Total Weight ÷ (Lbs/ft × Length)
+          // Lbs/ft is currently in weightStr (the Lbs/ft column leaked in).
+          // Total weight is in parts[6] when the document has that column.
+          const lbPerFtTable = WEIGHT_PER_FOOT[normalizeShapeKey(size)];
+          const weightNum = weightStr ? parseFloat(weightStr.replace(/[,\s]/g, "")) : NaN;
+          // Prefer the AISC table value; fall back to the printed Lbs/ft column value.
+          const lbPerFt = lbPerFtTable ?? (isFinite(weightNum) && weightNum > 0.5 && weightNum < 1000 ? weightNum : NaN);
+          const totalLenFt = ftNum + inPart / 12;
+          const totalWeightRaw = (parts[6] ?? "").replace(/[,\s]/g, "");
+          const totalWeight = parseFloat(totalWeightRaw);
+          if (lbPerFt && isFinite(totalWeight) && totalWeight > 0 && totalLenFt > 0) {
+            const computed = Math.round(totalWeight / (lbPerFt * totalLenFt));
+            realQty = (computed >= 1 && computed <= 999) ? computed : 1;
+          } else {
+            realQty = 1; // can't compute — best guess
+          }
+        }
+
+        if (realQty >= 1 && realQty <= 9999) {
+          qtyStr = String(realQty);
+          lengthStr = `${ftNum}'-${inPart}`;
+          weightStr = ""; // was Lbs/ft — discard
+          mark = "";
+          console.log(`[col-shift] ${size}: qty=${realQty}, length=${lengthStr}`);
+        }
+      }
+    }
+
+    // ── QTY sanity guard ────────────────────────────────────────────────
+    // Reject qty tokens with decimals/commas (e.g. Total Weight leaked in).
+    const qtyRaw = qtyStr.replace(/\s+/g, "");
+    if (/[.,]/.test(qtyRaw)) continue;
+    const qty = parseInt(qtyRaw, 10);
+    if (isNaN(qty) || qty <= 0 || qty > 9999) continue;
+
+    lengthStr = normalizeLengthStr(lengthStr
+      .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+      .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'"));
+
+    // ── LENGTH sanity guard (Lbs/ft leak protection) ────────────────────
+    // After the column-shift fix most leaks are gone, but if a bare decimal
+    // still matches the section's published lb/ft, drop the row.
+    const hasUnitMarker = /['"]|FT|IN/i.test(lengthStr);
+    if (!hasUnitMarker) {
+      const bare = parseFloat(lengthStr);
+      const lbPerFt = WEIGHT_PER_FOOT[normalizeShapeKey(size)];
+      if (lbPerFt && isFinite(bare) && Math.abs(bare - lbPerFt) < 0.5) {
+        continue; // Lbs/ft leaked into length — skip row
+      }
+    }
+
+    const lenDec = parseLengthToDecimal(lengthStr);
+
+    // ── PRINTED WEIGHT sanity guard ─────────────────────────────────────
+    // Discard weight values that match section's lb/ft (wrong column).
+    let printedWeight = weightStr ? parseFloat(weightStr.replace(/[,\s]/g, "")) : NaN;
+    if (isFinite(printedWeight) && printedWeight > 0) {
+      const lbPerFt = WEIGHT_PER_FOOT[normalizeShapeKey(size)];
+      if (lbPerFt && Math.abs(printedWeight - lbPerFt) < 0.5) {
+        printedWeight = NaN;
+      }
+    }
+
+    items.push({
+      qty,
+      size,
+      grade,
+      length: lengthStr,
+      len_dec: lenDec.toFixed(4),
+      pmark: mark.trim(),
+      seq: seq++,
+      ...(isFinite(printedWeight) && printedWeight > 0 ? { printedWeight } : {}),
+    });
+  }
+
+  return items;
+}
+
+export async function parseQuoteImage(filePath: string): Promise<QuoteLineItem[]> {
+  const openai = new OpenAI({
+    apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
+    baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+  });
+
+  const imageBuffer = fs.readFileSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
+  const base64Image = imageBuffer.toString("base64");
+
+  const response = await openai.chat.completions.create({
+    model: "gpt-4o",
+    messages: [
+      {
+        role: "system",
+        content: ocrSystemPromptForImages
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "image_url",
+            image_url: {
+              url: `data:${mimeType};base64,${base64Image}`,
+              detail: "high"
+            }
+          },
+          {
+            type: "text",
+            text: "Extract all structural steel line items from this material list image. Read each line carefully, especially the lengths. Output each item in the format: MARK | SIZE | GRADE | QTY | LENGTH"
+          }
+        ]
+      }
+    ],
+    max_tokens: 4096,
+    temperature: 0,
+  });
+
+  const ocrText = response.choices[0]?.message?.content || "";
+  if (!ocrText.trim()) {
+    return [];
+  }
+  const pipeItems = parsePipeDelimited(ocrText);
+  if (pipeItems.length > 0) return pipeItems;
+  return parseQuoteText(ocrText);
+}
+
+const SHAPE_CODE_MAP: Record<string, string> = {
+  "FB": "FL",
+  "PIPE": "TP",
+  "TS": "HSS",
+};
+
+function mapShapeCode(shape: string): string {
+  return SHAPE_CODE_MAP[shape.toUpperCase()] || shape.toUpperCase();
+}
+
+function normalizeGrade(grade: string): string {
+  grade = grade.replace(/-GR\.?\s*/i, " Gr. ").replace("GR.", "Gr.").replace("GR ", "Gr. ");
+  if (grade === "A500" || grade === "A500B") grade = "A500 Gr. B";
+  if (grade === "A53" || grade === "A53B") grade = "A53 Gr. B";
+  return grade;
+}
+
+// "Manual Pricing Combining List" format:
+// qty  Shape  dim x dim [x dim]  ft'-in  GRADE  weight# ...
+// e.g. "1 HSS 10 x 4 x 1/4 45'-0 A500 1009# ..."
+const COMBINING_LIST_LINE = /^\s*(\d+)\s+(HSS|TS|W|C|MC|L|PL|FL|FB|HP|WT|S|TP|PIPE)\s+(.+?)\s+(\d+'-\d+(?:\s+\d+\/\d+)?)\s+(A\d{2,4})\b/i;
+
+function parseCombiningList(text: string): QuoteLineItem[] {
+  const lines = text.split("\n").map(l => l.trim()).filter(l => l.length > 0);
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  // Detect combining-list / advanced-bill format by title or header row
+  const isCombiningList = lines.some(l =>
+    /Manual Pricing Combining List/i.test(l) ||
+    /Preliminary Advanced Bill/i.test(l) ||
+    /Advanced Bill/i.test(l) ||
+    /Qty\s+Sh/i.test(l)  // header always starts "Qty Sh..." regardless of spacing
+  );
+  if (!isCombiningList) return [];
+
+  for (const line of lines) {
+    if (isSkipLine(line)) continue;
+    if (/total|scrap|page\s+\d/i.test(line)) continue;
+
+    const m = line.match(COMBINING_LIST_LINE);
+    if (!m) continue;
+
+    const qty = parseInt(m[1], 10);
+    const rawShape = m[2].toUpperCase();
+    const shape = mapShapeCode(rawShape);
+    const rawDims = m[3].trim();
+    const rawLength = m[4].trim();
+    const rawGrade = m[5].trim().toUpperCase();
+
+    // Normalise dims — handle mixed fractions before collapsing spaces
+    // "3 1/2 x 3 x 1/4" → step1: "3 1/2X3X1/4" → step2: "3-1/2X3X1/4"
+    const dims = rawDims
+      .replace(/\s*[xX×]\s*/g, "X")            // "3 1/2 x 3 x 1/4" → "3 1/2X3X1/4"
+      .replace(/(\d+)\s+(\d+\/\d+)/g, "$1-$2") // "3 1/2" → "3-1/2"
+      .replace(/\s+/g, "");                     // remove any remaining spaces
+    const size = shape + dims;
+
+    let grade = normalizeGrade(rawGrade);
+    if (!grade) {
+      if (/^W|^S\d|^M\d|^WT/.test(size)) grade = "A992";
+      else if (/^HP/.test(size)) grade = "A572 Gr. 50";
+      else if (/^C|^MC|^L/.test(size)) grade = "A36";
+      else if (/^HSS/.test(size)) grade = "A500 Gr. B";
+      else if (/^TP/.test(size)) grade = "A53 Gr. B";
+      else grade = "A36";
+    }
+
+    const length = normalizeLengthStr(rawLength);
+    const lenDec = parseLengthToDecimal(length);
+
+    items.push({ qty, size, grade, length, len_dec: lenDec.toFixed(4), pmark: "", seq: seq++ });
+  }
+
+  return items;
+}
+
+const ADVANCE_BILL_LINE = /^\s*(\d+)\s*(C|MC|FB|HSS|TS|L|PIPE|W|HP|WT|S|PL|FL|TP)\s+(.+?)\s+(\d+'-\d*(?:\s*\d+\/\d+)?[""\u2033]?)\s+(A\d{2,4}(?:\s*(?:GR\.?\s*[A-Z0-9]|Gr\.?\s*[A-Z0-9]))?)\s*$/i;
+const ADVANCE_BILL_LINE_MERGED = /^\s*(\d+)\s*(C|MC|FB|HSS|TS|L|PIPE|W|HP|WT|S|PL|FL|TP)\s+(.+?)\s+(A(?:36|53|500|572|992)(?:\s*(?:GR\.?\s*[A-Z0-9]|Gr\.?\s*[A-Z0-9]))?)(\d+'-\d*(?:\s*\d+\/\d+)?[""\u2033]?)\s*$/i;
+
+function parseAdvanceBill(text: string): QuoteLineItem[] {
+  const lines = text.split("\n").map(l => l.trim()).filter(l => l.length > 0);
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  for (const line of lines) {
+    if (isSkipLine(line)) continue;
+
+    let m = line.match(ADVANCE_BILL_LINE);
+    let gradeGroup = 5;
+    let lengthGroup = 4;
+    if (!m) {
+      m = line.match(ADVANCE_BILL_LINE_MERGED);
+      if (m) {
+        gradeGroup = 4;
+        lengthGroup = 5;
+      }
+    }
+    if (!m) continue;
+
+    const qty = parseInt(m[1], 10);
+    if (qty <= 0) continue;
+
+    const rawShape = m[2].toUpperCase();
+    const shape = mapShapeCode(rawShape);
+    const rawDims = m[3].trim();
+    let grade = normalizeGrade(m[gradeGroup].toUpperCase().replace(/\*+/g, "").trim());
+
+    let size = "";
+    if (rawShape === "PIPE" || shape === "TP") {
+      const pipeDims = rawDims.replace(/\s+/g, "").toUpperCase();
+      size = shape + pipeDims;
+    } else {
+      const normDims = rawDims.replace(/\s*[xX×]\s*/g, "X").replace(/\s+/g, "").toUpperCase();
+      size = shape + normDims;
+    }
+
+    let lengthStr = normalizeLengthStr(m[lengthGroup].trim()
+      .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+      .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'"));
+
+    const lenDec = parseLengthToDecimal(lengthStr);
+
+    items.push({
+      qty,
+      size,
+      grade,
+      length: lengthStr,
+      len_dec: lenDec.toFixed(4),
+      pmark: "",
+      seq: seq++,
+    });
+  }
+
+  return items;
+}
+
+const INLINE_SIZE_PATTERN = /(W\d+X\d+(?:\.\d+)?|(?:HSS|TS)\d+(?:[-\s]\d+\/\d+|\/\d+)?X\d+(?:[-\s]\d+\/\d+|\/\d+)?X\d+(?:\/\d+)?|L\d+(?:[-\s]+\d+\/\d+)?X\d+(?:[-\s]+\d+\/\d+)?X\d+(?:\/\d+)?|C\d+X\d+(?:\.\d+)?|MC\d+X\d+(?:\.\d+)?|HP\d+X\d+|WT\d+X\d+(?:\.\d+)?|S\d+X\d+(?:\.\d+)?|PL\d+(?:\/\d+)?(?:\s+\d+\/\d+)?(?:X\d+(?:\s+\d+\/\d+)?)?|FL\d+(?:\/\d+)?(?:\s+\d+\/\d+)?(?:")?X\d+(?:\s+\d+\/\d+)?(?:")?|TP\d+[^\s]*)/i;
+
+const GRADE_PATTERN = /A\d{2,4}(?:[- ]?(?:GR\.?\s*[A-Z]|Gr\.?\s*[A-Z])|[A-C])?\**/i;
+
+const LENGTH_PATTERN = /(\d+[''\u2032]-?\s*\d+(?:[- ]\d+\/\d+)?(?:\s+\d+\/\d+)?[""\u2033]?|\d+[''\u2032]-?\s*\d+[""\u2033]|\d+[''\u2032])/;
+
+function tryParseInline(line: string): QuoteLineItem | null {
+  const sizeMatch = line.match(INLINE_SIZE_PATTERN);
+  if (!sizeMatch) return null;
+
+  const gradeMatch = line.match(GRADE_PATTERN);
+  if (!gradeMatch) return null;
+
+  const lengthMatch = line.match(LENGTH_PATTERN);
+  if (!lengthMatch) return null;
+
+  let size = sizeMatch[1].toUpperCase();
+  for (const [from, to] of Object.entries(SHAPE_CODE_MAP)) {
+    if (size.startsWith(from) && !size.startsWith(to)) {
+      size = to + size.substring(from.length);
+      break;
+    }
+  }
+  let grade = gradeMatch[0].toUpperCase().replace(/\*+/g, "").trim();
+  grade = normalizeGrade(grade);
+  const rawLength = lengthMatch[1]
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+  const length = normalizeLengthStr(rawLength);
+
+  const afterSize = line.substring(sizeMatch.index! + sizeMatch[0].length);
+  const gradeIdx = afterSize.toUpperCase().indexOf(gradeMatch[0].toUpperCase());
+  if (gradeIdx < 0) return null;
+  const afterGrade = afterSize.substring(gradeIdx + gradeMatch[0].length);
+
+  const qtyMatch = afterGrade.match(/\s+(\d+)\s+/);
+  if (!qtyMatch) return null;
+
+  const qty = parseInt(qtyMatch[1], 10);
+  if (qty <= 0 || qty > 10000) return null;
+
+  return { qty, size, grade, length, len_dec: "", pmark: "", seq: 0 };
+}
+
+// Handles BOM format: {qty} [mark] {SIZE} {GRADE} {LENGTH} [weight columns ignored]
+// e.g. "1 B1095 W8X18 A992 6'-6 7/16" 117 117"
+function compactShapeSpaces(s: string): string {
+  // Normalize spaced shape codes to canonical form:
+  //   "HSS 4 x 4 x 1/4"  → "HSS4X4X1/4"
+  //   "L 1-1/2 x 1-1/2 x 1/4" → "L1-1/2X1-1/2X1/4"
+  //   "W 5 x 9.5"        → "W5X9.5"
+  //   "C 12 x 20.7"      → "C12X20.7"
+  //   "MC 10 x 41.1"     → "MC10X41.1"
+  //
+  // The regex captures the shape prefix followed by one-or-more dim segments
+  // separated by 'x'/'X' (with any surrounding whitespace). Each dim segment
+  // can be an integer, decimal (9.5), fraction (1/4), or mixed (1-1/2).
+  // HSS/HSS-like prefixes are listed before single-letter ones so the
+  // alternation picks the longer match.
+  return s.replace(
+    /\b(HSS|TS|MC|HP|WT|PL|FL|FB|TP|W|C|S|L)\s+([\d][\d\/.\-]*(?:\s*[xX]\s*[\d][\d\/.\-]*)+)/gi,
+    (_m, prefix, dims) =>
+      prefix.toUpperCase() +
+      dims.replace(/\s*[xX]\s*/g, "X").replace(/\s+/g, "")
+  );
+}
+
+function tryParseQtyFirst(line: string): QuoteLineItem | null {
+  const leadingQty = line.match(/^\s*(\d{1,4})\s+/);
+  if (!leadingQty) return null;
+  const qty = parseInt(leadingQty[1], 10);
+  if (qty <= 0) return null;
+
+  const afterQty = compactShapeSpaces(line.substring(leadingQty[0].length));
+
+  const sizeMatch = afterQty.match(INLINE_SIZE_PATTERN);
+  if (!sizeMatch) return null;
+
+  // Optional piece mark between qty and size (e.g. "B1095")
+  const markCandidate = afterQty.substring(0, sizeMatch.index!).trim();
+  const pmark = /^[A-Za-z]\w*$/.test(markCandidate) ? markCandidate : "";
+
+  let size = sizeMatch[1].toUpperCase();
+  for (const [from, to] of Object.entries(SHAPE_CODE_MAP)) {
+    if (size.startsWith(from) && !size.startsWith(to)) {
+      size = to + size.substring(from.length);
+      break;
+    }
+  }
+
+  const afterSize = afterQty.substring(sizeMatch.index! + sizeMatch[0].length);
+
+  const gradeMatch = afterSize.match(GRADE_PATTERN);
+  if (!gradeMatch) return null;
+  let grade = normalizeGrade(gradeMatch[0].toUpperCase().replace(/\*+/g, "").trim());
+
+  const afterGrade = afterSize.substring(afterSize.toUpperCase().indexOf(gradeMatch[0].toUpperCase()) + gradeMatch[0].length);
+
+  const lengthMatch = afterGrade.match(LENGTH_PATTERN);
+  if (!lengthMatch) return null;
+  const length = normalizeLengthStr(lengthMatch[1]
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'"));
+
+  return { qty, size, grade, length, len_dec: "", pmark, seq: 0 };
+}
+
+function isSkipLine(line: string): boolean {
+  if (/^\s*Total for:/i.test(line) || /^\s*Total:/i.test(line) || line.trim() === "END OF REPORT") return true;
+  if (/^\s*Quote\s*#/i.test(line) || /^\s*MATERIAL LIST/i.test(line)) return true;
+  if (/^\s*Date:/i.test(line) || /^\s*Time:/i.test(line)) return true;
+  if (/^\s*Page:\s*\d+/i.test(line)) return true;
+  if (/^\s*Mark\s*$/i.test(line)) return true;
+  if (/^\s*Profile\s+Grade\s+Qty/i.test(line)) return true;
+  if (/^\s*PROJECT NAME:/i.test(line) || /^\s*JOB NUMBER:/i.test(line)) return true;
+  if (/^\(Enter\s/i.test(line)) return true;
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(line.trim())) return true;
+  if (/^\d{2}:\d{2}:\d{2}[ap]m$/i.test(line.trim())) return true;
+  if (/^\d+\s*lbs$/i.test(line.trim())) return true;
+  if (/Area\(in2\)/i.test(line)) return true;
+  if (/Weight\(lbs\)/i.test(line)) return true;
+  return false;
+}
+
+const SIZE_PATTERN_START = /^(W\d+X\d+(?:\.\d+)?|(?:HSS|TS)\d+X\d+X\d+(?:\/\d+)?|L\d+X\d+X\d+(?:\/\d+)?|C\d+X\d+(?:\.\d+)?|MC\d+X\d+(?:\.\d+)?|HP\d+X\d+|WT\d+X\d+(?:\.\d+)?|S\d+X\d+(?:\.\d+)?|PL\d+(?:X\d+)?|FL\d+\/?\d*"?X\d+"?)/i;
+
+const CUTTING_LIST_SECTION_PATTERN = /^(W|HSS|TS|C|MC|L|HP|WT|S|PL|FL|FB|PIPE|TP)\s+(\d+[X\/][\dX\/\.]+(?:\.\d+)?)\s+(A\d{2,4}(?:[- ]?(?:GR\.?\s*[A-Z0-9]|Gr\.?\s*[A-Z0-9]|[A-C]))?)/i;
+
+// ── Tarr Metal Works "Cut List (Break By Width)" parser ───────────────────────
+// Section headers carry the shape, grade, and size (e.g. "W A992 18 x 35",
+// "HSS A500-GR.C 10 x 6 x 5/16", "PL A36 3/8 x 6 3/8", "PIPE A53 6STD"); each
+// row underneath is a single line whose meaningful columns are
+// Qty | (optional) Width | Length | Piece Mark, followed by Seq, Ref #, Remark,
+// and four numeric columns (Feet, Sq/Ft, S.Area, Weight#) we ignore. The user
+// asked us to read only qty / length / pcmark to avoid confusing the four
+// trailing numeric columns with the length.
+const TARR_REPORT_SIGNATURE = /Cut List \(Break By Width\)/i;
+const TARR_SECTION_PATTERN =
+  /^(W|HSS|TS|C|MC|L|HP|WT|S|PL|FL|FB|PIPE|TP)\s+(A\d+(?:[- ]?GR\.?[- ]?[A-Z0-9]+)?)\s+((?:\d+(?:\.\d+)?(?:\s+\d+\/\d+)?|\d+\/\d+)(?:\s*[xX]\s*(?:\d+(?:\.\d+)?(?:\s+\d+\/\d+)?|\d+\/\d+))*(?:STD|XS|XXS)?)\s*$/i;
+const TARR_REMARK_WORDS =
+  /^(BEAM|PLATE|BOLLARD|ANGLE|CHANNEL|TUBE|PIPE|COLUMN|GIRDER|BRACE|POST|BAR|SHAPE|TS|HSS|JOIST)$/i;
+
+function normalizeTarrDims(dims: string): string {
+  // " x " between dims becomes "X"; whitespace inside a single dim
+  // (e.g. the mixed-number "6 3/8") is preserved so it stays human-readable.
+  return dims.replace(/\s*[xX]\s*/g, "X").trim();
+}
+
+function parseTarrSectionHeader(
+  line: string
+): { size: string; grade: string } | null {
+  const m = line.match(TARR_SECTION_PATTERN);
+  if (!m) return null;
+  const shape = mapShapeCode(m[1].toUpperCase());
+  const grade = normalizeGrade(m[2].toUpperCase().trim());
+  const dims = normalizeTarrDims(m[3]);
+  if (!dims) return null;
+  return { size: shape + dims, grade };
+}
+
+function parseTarrCutList(text: string): QuoteLineItem[] {
+  if (!TARR_REPORT_SIGNATURE.test(text)) return [];
+
+  const lines = text.split("\n");
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+  let currentSize = "";
+  let currentGrade = "";
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // "W A992 16 x 26 - Continued..." appears at the top of each page after a
+    // page break. It is not a new section — keep the current shape/grade.
+    if (/-\s*Continued\.\.\.\s*$/i.test(line)) continue;
+
+    const section = parseTarrSectionHeader(line);
+    if (section) {
+      currentSize = section.size;
+      currentGrade = section.grade;
+      continue;
+    }
+
+    if (!currentSize) continue;
+
+    // Data row must lead with an integer Qty.
+    const qtyMatch = line.match(/^(\d+)\b/);
+    if (!qtyMatch) continue;
+    const qty = parseInt(qtyMatch[1], 10);
+    if (qty <= 0 || qty > 100000) continue;
+
+    // Length must be a feet-inches token (apostrophe). This single requirement
+    // naturally drops the per-group subtotal rows like
+    //   "  7                                                113.92  0.00  558.19  3,987#"
+    // because they have no apostrophe-bearing token.
+    const lenMatch = line.match(LENGTH_PATTERN);
+    if (!lenMatch) continue;
+    const rawLength = lenMatch[1]
+      .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+      .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+    const length = normalizeLengthStr(rawLength);
+
+    // Piece Mark is the first letter-led alphanumeric token AFTER the length
+    // (e.g. B139, A15, p36, M2, an40, VB4). Skip the obvious Remark words like
+    // BEAM / PLATE / BOLLARD that may follow the piece mark.
+    const afterLength = line.substring(lenMatch.index! + lenMatch[0].length);
+    let pmark = "";
+    const pmarkRegex = /\b([A-Za-z][A-Za-z0-9]*)\b/g;
+    let pm: RegExpExecArray | null;
+    while ((pm = pmarkRegex.exec(afterLength)) !== null) {
+      const candidate = pm[1];
+      if (TARR_REMARK_WORDS.test(candidate)) continue;
+      pmark = candidate;
+      break;
+    }
+
+    const lenDec = parseLengthToDecimal(length);
+    items.push({
+      qty,
+      size: currentSize,
+      grade: currentGrade,
+      length,
+      len_dec: lenDec.toFixed(4),
+      pmark,
+      seq: seq++,
+    });
+  }
+
+  return items;
+}
+
+function parseCuttingList(text: string): QuoteLineItem[] {
+  const lines = text.split("\n").map(l => l.trim());
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+  let currentSize = "";
+  let currentGrade = "";
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const sectionMatch = line.match(CUTTING_LIST_SECTION_PATTERN);
+    if (sectionMatch) {
+      const shape = mapShapeCode(sectionMatch[1]);
+      const dims = sectionMatch[2].toUpperCase().replace(/\s+/g, "");
+      currentSize = shape + dims;
+      currentGrade = normalizeGrade(sectionMatch[3].toUpperCase().replace(/\*+/g, "").trim());
+      i++;
+      continue;
+    }
+
+    if (currentSize && /^[A-Za-z0-9]{2,}$/.test(line) && /[A-Za-z]/.test(line) && !/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(line) && !/^(Straight|Cut|PO|Page|Item|Piecemark|Qty|Length|Width|Assembly|Date|Roll|Ref|Total|Facility|Contract|Select|Selection|Shaft|Section|Covered|Main|North|mmasucci|Of)$/i.test(line)) {
+      const pmark = line;
+      let qty = 0;
+      let length = "";
+
+      let j = i + 1;
+      while (j < lines.length && j <= i + 10) {
+        const nextLine = lines[j].trim();
+
+        if (!nextLine || nextLine === " ") { j++; continue; }
+
+        if (nextLine.match(CUTTING_LIST_SECTION_PATTERN)) break;
+        if (/^Item Total:/.test(nextLine)) break;
+        if (/^[A-Za-z0-9]{2,}$/.test(nextLine) && /[A-Za-z]/.test(nextLine) && !/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(nextLine) && qty > 0 && length) break;
+
+        if (qty === 0 && /^\d+$/.test(nextLine)) {
+          qty = parseInt(nextLine, 10);
+          j++;
+          continue;
+        }
+
+        if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(nextLine)) {
+          j++;
+          continue;
+        }
+
+        if (!length && LENGTH_PATTERN.test(nextLine)) {
+          const lm = nextLine.match(LENGTH_PATTERN);
+          if (lm) {
+            length = lm[1]
+              .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+              .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+          }
+          j++;
+          continue;
+        }
+
+        j++;
+      }
+
+      if (qty > 0 && length && currentSize) {
+        const lenDec = parseLengthToDecimal(length);
+        items.push({
+          qty,
+          size: currentSize,
+          grade: currentGrade,
+          length,
+          len_dec: lenDec.toFixed(4),
+          pmark,
+          seq: seq++,
+        });
+      }
+
+      i = j;
+    } else {
+      i++;
+    }
+  }
+
+  return items;
+}
+
+// Shape keyword table: [pattern, shape-prefix, default-grade]
+const AT_SHAPE_KEYWORDS: Array<[RegExp, string, string]> = [
+  [/\bsquare\s+bar\b/i, "SQ", "A36"],
+  [/\bbar\s+channel\b/i, "C", "A36"],
+  [/\btube\s+steel\b/i, "HSS", "A500 Gr. B"],
+  [/\btube\b/i, "HSS", "A500 Gr. B"],
+  [/\bangle\b/i, "L", "A36"],
+  [/\bflat\s+bar\b/i, "FL", "A36"],
+  [/\bplate\b/i, "PL", "A36"],
+  [/\bpipe\b/i, "TP", "A53 Gr. B"],
+  [/\bchannel\b/i, "C", "A36"],
+  [/\bbeam\b/i, "W", "A992"],
+];
+
+// Parse lines like "521/2" square bar @ 20'-0"" or "16" x 3-1/2" x 1/2" Angle @ 20'-0""
+function parseAtDelimitedLine(line: string): QuoteLineItem | null {
+  // Require "@" with surrounding content and a length after it
+  const atIdx = line.indexOf("@");
+  if (atIdx < 0) return null;
+  const descRaw = line.slice(0, atIdx).trim();
+  const lengthRaw = line.slice(atIdx + 1).trim();
+  if (!descRaw || !LENGTH_PATTERN.test(lengthRaw)) return null;
+
+  const lengthMatch = lengthRaw.match(LENGTH_PATTERN);
+  if (!lengthMatch) return null;
+  const length = normalizeLengthStr(
+    lengthMatch[1]
+      .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+      .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+  );
+
+  // Try to find a shape keyword in the description
+  let shape = "";
+  let grade = "A36";
+  let working = descRaw;
+
+  for (const [kw, sh, gr] of AT_SHAPE_KEYWORDS) {
+    if (kw.test(working)) {
+      shape = sh;
+      grade = gr;
+      working = working.replace(kw, "").trim();
+      break;
+    }
+  }
+
+  if (!shape) {
+    // No keyword — try INLINE_SIZE_PATTERN on normalized desc (e.g. "3C 12 x 20.7")
+    const normDesc = working
+      .replace(/\s*[xX×]\s*/g, "X")
+      .replace(/([A-Za-z]+)\s+(\d)/g, "$1$2");
+    const sm = normDesc.match(INLINE_SIZE_PATTERN);
+    if (!sm) return null;
+    const beforeSize = normDesc.slice(0, sm.index!).trim();
+    const qty = parseInt(beforeSize, 10);
+    if (isNaN(qty) || qty <= 0 || String(qty) !== beforeSize) return null;
+    let size = sm[1].toUpperCase();
+    for (const [from, to] of Object.entries(SHAPE_CODE_MAP)) {
+      if (size.startsWith(from) && !size.startsWith(to)) { size = to + size.slice(from.length); break; }
+    }
+    // default grade by shape
+    const gradeForSize = /^W|^S\d|^M\d|^WT/.test(size) ? "A992"
+      : /^HP/.test(size) ? "A572 Gr. 50"
+      : /^C|^MC|^L/.test(size) ? "A36"
+      : /^HSS/.test(size) ? "A500 Gr. B"
+      : /^TP/.test(size) ? "A53 Gr. B" : "A36";
+    const lenDec = parseLengthToDecimal(length);
+    return { qty, size, grade: gradeForSize, length, len_dec: lenDec.toFixed(4), pmark: "", seq: 0 };
+  }
+
+  // working now contains "{qty}{dims}" possibly concatenated
+  const leadMatch = working.match(/^(\d+)(.*)/);
+  if (!leadMatch) return null;
+  const allDigits = leadMatch[1];
+  const afterDigits = leadMatch[2];
+
+  let qty = -1;
+  let dims = "";
+
+  // Max plausible first-dimension (inches) by shape — used to reject impossible splits
+  const maxFirstDim: Record<string, number> = {
+    SQ: 6, L: 12, C: 18, MC: 18, FL: 24, PL: 60, HSS: 24, W: 40, TP: 16,
+  };
+  const dimCap = maxFirstDim[shape] ?? 40;
+
+  // Try splits from shortest to longest digit sequence
+  // Pick the first split where the remainder is a plausible dimension
+  for (let n = 1; n <= allDigits.length; n++) {
+    const qCandidate = parseInt(allDigits.slice(0, n), 10);
+    const rest = (allDigits.slice(n) + afterDigits).trim();
+    if (!rest) continue;
+    // Skip leading-zero multi-digit numbers (not valid dim starts)
+    if (rest[0] === "0" && rest.length > 1 && /\d/.test(rest[1])) continue;
+    // Check for proper fraction start: numerator < denominator
+    const fracStart = rest.match(/^(\d+)\/(\d+)/);
+    if (fracStart) {
+      const num = parseInt(fracStart[1], 10);
+      const den = parseInt(fracStart[2], 10);
+      if (num >= den) continue; // improper fraction → not start of a dimension
+    }
+    // Dimension must start with a digit
+    if (!/^\d/.test(rest)) continue;
+    // Reject if first dim value exceeds shape-specific cap
+    const fdm = rest.match(/^(\d+)(?:\/(\d+))?/);
+    if (fdm) {
+      const fdVal = parseInt(fdm[1], 10) / (fdm[2] ? parseInt(fdm[2], 10) : 1);
+      if (fdVal > dimCap) continue;
+    }
+    qty = qCandidate;
+    dims = rest;
+    break;
+  }
+
+  if (qty < 0) {
+    qty = parseInt(allDigits, 10);
+    dims = afterDigits.trim();
+  }
+  if (qty <= 0 || !dims) return null;
+
+  // Split dims on x/X/× separators, strip quotes
+  const dimParts = dims
+    .split(/\s*[xX×]\s*/)
+    .map(d => d.trim().replace(/["]/g, "").trim())
+    .filter(d => d.length > 0);
+
+  let size: string;
+  if (shape === "SQ") {
+    size = "SQ" + (dimParts[0] || "").replace(/\s+/g, "");
+  } else if (dimParts.length >= 3) {
+    size = shape + dimParts[0] + "X" + dimParts[1] + "X" + dimParts[2];
+  } else if (dimParts.length === 2) {
+    size = shape + dimParts[0] + "X" + dimParts[1];
+  } else {
+    size = shape + (dimParts[0] || "");
+  }
+
+  size = size.toUpperCase().replace(/\s+/g, "");
+  if (!size || size === shape) return null;
+
+  const lenDec = parseLengthToDecimal(length);
+  return { qty, size, grade, length, len_dec: lenDec.toFixed(4), pmark: "", seq: 0 };
+}
+
+// ── Structured Material Report parser ─────────────────────────────────────
+// Handles tabular PDF reports with columns: SL No. | Quantity | Material | Length | Pcmk | Weight | Grade
+// e.g. Custom Iron Works / ASF "Material Summary" reports
+export function parseMaterialReport(text: string): QuoteLineItem[] {
+  const lines = text.split("\n");
+  // Require a header line that has both "Material" and "Pcmk" (or "Pcmark")
+  const headerIdx = lines.findIndex(l =>
+    /material/i.test(l) && /pcm?k/i.test(l) && /length/i.test(l)
+  );
+  if (headerIdx < 0) return [];
+
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  function normLen(raw: string): string {
+    const dashM = raw.match(/^(\d+)-(\d+)(?:\s+(\d+\/\d+))?$/);
+    if (dashM) return dashM[3] ? `${dashM[1]}'-${dashM[2]} ${dashM[3]}` : `${dashM[1]}'-${dashM[2]}`;
+    const mixM = raw.match(/^(\d+)\s+(\d+\/\d+)$/);
+    if (mixM) return `0'-${mixM[1]} ${mixM[2]}`;
+    if (/^\d+$/.test(raw.trim())) return `0'-${raw.trim()}`;
+    return raw;
+  }
+
+  function decLen(raw: string): number {
+    const dashM = raw.match(/^(\d+)-(\d+)(?:\s+(\d+)\/(\d+))?$/);
+    if (dashM) {
+      const frac = dashM[3] ? parseInt(dashM[3]) / parseInt(dashM[4]) : 0;
+      return parseInt(dashM[1]) + (parseInt(dashM[2]) + frac) / 12;
+    }
+    const mixM = raw.match(/^(\d+)\s+(\d+)\/(\d+)$/);
+    if (mixM) return (parseInt(mixM[1]) + parseInt(mixM[2]) / parseInt(mixM[3])) / 12;
+    if (/^\d+$/.test(raw.trim())) return parseInt(raw.trim()) / 12;
+    return 0;
+  }
+
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    // Row pattern: SL  QTY  MATERIAL  LENGTH  PCMK  WEIGHT  GRADE
+    // LENGTH forms: "37-4" | "15-6 3/16" | "7 1/2" | "11" | "4"
+    // Using precise non-backtracking length group: FT-IN FRAC or IN FRAC or plain number
+    const m = line.match(
+      /^\s*\d+\s+(\d+)\s+(\S+)\s+(\d+(?:-\d+)?(?:\s+\d+\/\d+)?)\s+(\S+)\s+([\d,.]+)\s+(\S+)\s*$/
+    );
+    if (!m) continue;
+    const qty    = parseInt(m[1]);
+    const size   = m[2].toUpperCase().replace(/x/gi, "X");
+    const lenRaw = m[3].trim();
+    const pmark  = m[4];
+    const weightRaw = m[5].replace(/,/g, "");
+    const printedWeight = parseFloat(weightRaw);
+    const rawGrade = m[6].trim();
+    const grade  = rawGrade.replace(/^A500B$/i, "A500 Gr. B")
+                           .replace(/^A500\s*Gr\s*B$/i, "A500 Gr. B");
+    const length = normLen(lenRaw);
+    const len_dec = decLen(lenRaw).toFixed(4);
+    items.push({
+      qty, size, grade, length, len_dec, pmark, seq: seq++,
+      ...(isFinite(printedWeight) && printedWeight > 0 ? { printedWeight } : {}),
+    });
+  }
+  return items;
+}
+
+// Tekla-style "Profile / Grade / Qty. / Length" section report.
+// Rows are grouped by profile section; each section closes with a
+// "Total for: <full profile>" line. pdftotext often renders the column
+// with letter-spacing (e.g. "H S S 2 - 1 / 2 X 2 - 1 / 2 X 1 /") AND
+// truncates long profiles, so we always trust the Total-for line for
+// the section's authoritative size.
+// FabSuite "Request For Quote" format. Each item is a data row whose
+// columns are: Qty | Shape | Grade | Finish | Dimensions | Length |
+// Comment | Ref# | Job# | Date Required | Weight. For plate/PL items the
+// grade often spans the line above (e.g. "MIL-S-22698") and the line
+// below (e.g. "EH-36T") so the data line itself has an empty grade
+// cell. We detect the format by header and then merge adjacent grade
+// fragments into the row when the data line lacks a grade.
+export function parseFabSuiteRfq(text: string): QuoteLineItem[] {
+  const rawLines = text.split("\n");
+
+  // Detect header: contains Qty + Shape + Dimensions + Length (in this order)
+  const hasHeader = rawLines.some(l => {
+    const sq = l.replace(/\s+/g, " ").toLowerCase();
+    return /\bqty\b/.test(sq) && /\bshape\b/.test(sq)
+      && /\bdimensions\b/.test(sq) && /\blength\b/.test(sq);
+  });
+  if (!hasHeader) return [];
+
+  // Recognised structural shape codes that may appear in the Shape column
+  const SHAPE_RE = /^(HSS|TS|PL|PLT|PLATE|W|L|C|MC|HP|WT|MT|ST|S|M|FL|FB|TP|PIPE|RD|BAR)$/i;
+  // Token that looks like a grade fragment (e.g. "A500-GR.B", "MIL-S-22698",
+  // "EH-36T", "AH-36", "A36", "A572-GR.50")
+  const isGradeFragment = (s: string): boolean => {
+    const t = s.trim();
+    if (!t) return false;
+    if (/^A\d{2,4}([- ]?GR\.?\s*[A-Z0-9]+)?$/i.test(t)) return true;     // A500-GR.B
+    if (/^MIL[- ]?[A-Z]?[- ]?\d+/i.test(t)) return true;                  // MIL-S-22698
+    if (/^[A-Z]{1,3}-?\d{1,3}[A-Z]?$/i.test(t)) return true;              // EH-36T, AH-36
+    if (/^GR\.?\s*\d+$/i.test(t)) return true;                            // GR.50
+    return false;
+  };
+
+  // Token that looks like a dimensions string (e.g. "10 x 4 x 1/4",
+  // "1 x 12", "1 1/2 x 36", "24 x 94")
+  const isDimsToken = (s: string): boolean => {
+    const t = s.trim();
+    if (!t) return false;
+    return /^\d+(?:\s+\d+\/\d+)?(?:\.\d+)?(?:\s*[xX]\s*\d+(?:\s+\d+\/\d+)?(?:\.\d+)?){1,2}$/.test(t);
+  };
+
+  // Token that looks like a length (e.g. "24'-0", "5'-9", "6'-0", "40'-0")
+  const isLengthToken = (s: string): boolean => /^\d+\s*['\u2032]\s*-?\s*\d*(?:\s+\d+\/\d+)?\s*["\u2033]?$/.test(s.trim());
+
+  // Helper: collect grade fragments from a line by splitting on 2+ spaces
+  // and keeping only those that look like grades.
+  const gradesFromLine = (line: string): string[] => {
+    return line.split(/\s{2,}/).map(s => s.trim()).filter(s => s && isGradeFragment(s));
+  };
+
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (!line.trim()) continue;
+
+    // Data row must start with: leading whitespace, qty, shape
+    const start = line.match(/^\s*(\d{1,4})\s+([A-Z]{1,5})\b/i);
+    if (!start) continue;
+    const qty = parseInt(start[1], 10);
+    if (!isFinite(qty) || qty <= 0 || qty > 100000) continue;
+    const shapeRaw = start[2].toUpperCase();
+    if (!SHAPE_RE.test(shapeRaw)) continue;
+
+    // Split the row on 2+ spaces. We expect tokens like:
+    //   ["1", "HSS", "A500-GR.B", "10 x 4 x 1/4", "24'-0", "538#"]
+    //   ["100", "PL", "1 x 12", "5'-9", "1-3", "23,483#"]
+    const cols = line.split(/\s{2,}/).map(c => c.trim()).filter(Boolean);
+    if (cols.length < 4) continue;
+
+    // Locate dims and length tokens by content
+    const dimsIdx = cols.findIndex(isDimsToken);
+    const lengthIdx = cols.findIndex(isLengthToken);
+    if (dimsIdx < 0 || lengthIdx < 0 || lengthIdx <= dimsIdx) continue;
+
+    const dims = cols[dimsIdx];
+    const length = cols[lengthIdx];
+
+    // Ref/pmark = first token after length that looks like "N-N" or short id
+    let pmark = "";
+    for (let k = lengthIdx + 1; k < cols.length; k++) {
+      const t = cols[k];
+      if (/^\d+-\d+$/.test(t)) { pmark = t; break; }
+    }
+
+    // Grade: prefer tokens between Shape and dims on the data line; if
+    // empty, pull grade fragments from the lines immediately above/below
+    // (FabSuite splits long grades like "MIL-S-22698 / EH-36T" across rows).
+    let gradeParts: string[] = [];
+    for (let k = 2; k < dimsIdx; k++) {
+      const t = cols[k];
+      if (isGradeFragment(t)) gradeParts.push(t);
+    }
+    if (gradeParts.length === 0) {
+      if (i > 0) gradeParts.push(...gradesFromLine(rawLines[i - 1]));
+      if (i + 1 < rawLines.length) gradeParts.push(...gradesFromLine(rawLines[i + 1]));
+    }
+    // De-duplicate, preserve order
+    const seen = new Set<string>();
+    gradeParts = gradeParts.filter(g => {
+      const k = g.toUpperCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    const grade = normalizeGrade(gradeParts.join(" ").trim());
+
+    // Compose size: SHAPE + dims, normalized to canonical form using
+    // hyphens for mixed fractions so downstream consumers don't collapse
+    // "1 1/2" into "11/2". E.g. "HSS10X4X1/4", "PL1X12", "PL1-1/2X36".
+    const dimsCompact = dims
+      .replace(/\s*[xX]\s*/g, "X")
+      .replace(/(\d)\s+(\d+\/\d+)/g, "$1-$2")
+      .trim();
+    let shape = shapeRaw;
+    if (shape === "PLT" || shape === "PLATE") shape = "PL";
+    const size = `${shape}${dimsCompact}`.toUpperCase();
+
+    const lenDec = parseLengthToDecimal(normalizeLengthStr(length));
+    items.push({
+      qty,
+      size,
+      grade,
+      length: normalizeLengthStr(length),
+      len_dec: lenDec.toFixed(4),
+      pmark,
+      seq: seq++,
+    });
+  }
+
+  return items;
+}
+
+export function parseTeklaProfileReport(text: string): QuoteLineItem[] {
+  const rawLines = text.split("\n");
+
+  // Detect format: header line containing Profile / Grade / Qty / Length
+  // (tolerant of letter-spacing "Prof i l e   Gr ade   Qt y .   Leng t h")
+  const hasHeader = rawLines.some(l => {
+    const squished = l.replace(/\s+/g, "").toLowerCase();
+    return squished.includes("profile") && squished.includes("grade")
+      && squished.includes("qty") && squished.includes("length");
+  });
+  if (!hasHeader) return [];
+
+  // Must have at least one "Total for:" anchor (tolerant of letter-spacing)
+  const hasTotal = rawLines.some(l => /totalfor:/i.test(l.replace(/\s+/g, "")));
+  if (!hasTotal) return [];
+
+  type Row = { profile: string; grade: string; qty: number; length: string; weight: number };
+  const items: QuoteLineItem[] = [];
+  let buffer: Row[] = [];
+  let seq = 1;
+
+  function squish(s: string): string {
+    return s.replace(/\s+/g, "").toUpperCase();
+  }
+
+  function normalizeGradeToken(raw: string): string {
+    let g = squish(raw);
+    // "A500-GR" / "A500GR" with no trailing letter → bare grade; let
+    // normalizeGrade canonicalize (A500 → "A500 Gr. B").
+    const bare = g.match(/^(A\d{2,4})-?GR\.?$/i);
+    if (bare) g = bare[1];
+    // "A500-GRB" / "A500GRB" → "A500-GR.B"
+    const withLetter = g.match(/^(A\d{2,4})-?GR\.?([A-Z])$/i);
+    if (withLetter) g = `${withLetter[1]}-GR.${withLetter[2]}`;
+    return normalizeGrade(g);
+  }
+
+  function normalizeLengthToken(raw: string): string {
+    // Collapse spaces inside fractions: "13 / 16" → "13/16"
+    const cleaned = raw.replace(/(\d+)\s*\/\s*(\d+)/g, "$1/$2").trim();
+    return normalizeLengthStr(cleaned);
+  }
+
+  function looksLikeLength(s: string): boolean {
+    // Must contain a foot mark or look like an inch-only length
+    return /['\u2032]/.test(s) || /^\d+(?:\s+\d+\/\d+)?\s*["\u2033]$/.test(s);
+  }
+
+  function flushBuffer(sectionProfile: string | null) {
+    for (const r of buffer) {
+      // Always prefer the section's full profile when available — the row
+      // profile is often truncated (HSS2-1/2X2-1/2X1/ → drops "4").
+      const size = sectionProfile ?? r.profile;
+      if (!size) continue;
+      const lenDec = parseLengthToDecimal(r.length);
+      items.push({
+        qty: r.qty,
+        size,
+        grade: r.grade,
+        length: r.length,
+        len_dec: lenDec.toFixed(4),
+        pmark: "",
+        seq: seq++,
+        ...(r.weight > 0 ? { printedWeight: r.weight } : {}),
+      });
+    }
+    buffer = [];
+  }
+
+  for (const rawLine of rawLines) {
+    if (!rawLine.trim()) continue;
+
+    // Split row on 3+ space gaps (the Tekla report uses a fixed-width
+    // layout, so true column gaps are always 3+ spaces).
+    const cols = rawLine.split(/\s{3,}/).map(c => c.trim()).filter(c => c.length > 0);
+
+    // "Total for: <profile>" line — letter-spacing may put "Total" and
+    // "for: <profile>" in separate columns. Look for any column whose
+    // squished form starts with "totalfor:" or "for:".
+    let sectionProfile: string | null = null;
+    for (let ci = 0; ci < cols.length; ci++) {
+      const sq = cols[ci].replace(/\s+/g, "").toLowerCase();
+      if (sq.startsWith("totalfor:")) {
+        sectionProfile = cols[ci].replace(/\s+/g, "").substring("totalfor:".length).toUpperCase();
+        break;
+      }
+      if (sq.startsWith("for:") && ci > 0 &&
+          cols[ci - 1].replace(/\s+/g, "").toLowerCase() === "total") {
+        sectionProfile = cols[ci].replace(/\s+/g, "").substring("for:".length).toUpperCase();
+        break;
+      }
+    }
+    if (sectionProfile) {
+      flushBuffer(sectionProfile);
+      continue;
+    }
+
+    // Skip obvious non-data lines
+    if (/^[\s\-=]+$/.test(rawLine)) continue;
+    if (/page\s*:?\s*\d+/i.test(rawLine.replace(/\s+/g, " "))) continue;
+    if (/end\s*of\s*report/i.test(rawLine.replace(/\s+/g, " "))) continue;
+    if (/project\s*name/i.test(rawLine.replace(/\s+/g, " "))) continue;
+    if (/job\s*number/i.test(rawLine.replace(/\s+/g, " "))) continue;
+    if (/material\s*list/i.test(rawLine.replace(/\s+/g, " "))) continue;
+    {
+      const sq = rawLine.replace(/\s+/g, "").toLowerCase();
+      if (sq.startsWith("profile") && sq.includes("grade")) continue;
+    }
+
+    // Expected columns: Profile | Grade | Qty | Length | Area | Weight (6)
+    // For long profiles, Profile and Grade may merge into one column (5).
+    if (cols.length < 5 || cols.length > 6) continue;
+
+    let profileRaw: string;
+    let gradeRaw: string;
+    let qtyStr: string;
+    let lengthRaw: string;
+    let areaStr: string;
+    let weightStr: string;
+
+    if (cols.length === 6) {
+      [profileRaw, gradeRaw, qtyStr, lengthRaw, areaStr, weightStr] = cols;
+    } else {
+      // 5 cols: profile and grade are merged
+      const merged = cols[0];
+      // Match the grade portion at the end: "Axxx[-]GR[.]?[A-Z]?"
+      // Letter-spacing inside the merged token has already been removed by
+      // squishing? No — cols still contain raw text. Use a tolerant regex.
+      const gm = merged.match(/(A\s*\d(?:\s*\d){1,3}\s*-?\s*GR(?:\s*\.)?(?:\s*[A-Z])?)\s*$/i);
+      if (!gm) continue;
+      gradeRaw = gm[1];
+      profileRaw = merged.substring(0, gm.index!).trim();
+      [qtyStr, lengthRaw, areaStr, weightStr] = cols.slice(1) as [string, string, string, string];
+    }
+
+    // Validate qty
+    const qty = parseInt(qtyStr.replace(/\s+/g, ""), 10);
+    if (!isFinite(qty) || qty <= 0 || qty > 100000) continue;
+
+    // Validate length looks like a length
+    if (!looksLikeLength(lengthRaw)) continue;
+
+    // Validate area + weight are numeric
+    const weight = parseFloat(weightStr.replace(/[,\s]/g, ""));
+    if (!isFinite(weight)) continue;
+    const area = parseFloat(areaStr.replace(/[,\s]/g, ""));
+    if (!isFinite(area)) continue;
+
+    const profile = squish(profileRaw);
+    if (!profile || !/^[A-Z]/.test(profile)) continue;
+
+    const grade = normalizeGradeToken(gradeRaw);
+    const length = normalizeLengthToken(lengthRaw);
+    if (!length) continue;
+
+    buffer.push({ profile, grade, qty, length, weight: weight > 0 ? weight : 0 });
+  }
+
+  // Flush any trailing buffer (no Total-for at end) using row profiles as-is
+  if (buffer.length > 0) flushBuffer(null);
+
+  return items;
+}
+
+export function parseQuoteText(text: string): QuoteLineItem[] {
+  const lines = text.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const items: QuoteLineItem[] = [];
+  let seq = 1;
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (isSkipLine(line)) {
+      i++;
+      continue;
+    }
+
+    const qtyFirstResult = tryParseQtyFirst(line);
+    if (qtyFirstResult) {
+      const lenDec = parseLengthToDecimal(qtyFirstResult.length);
+      qtyFirstResult.len_dec = lenDec.toFixed(4);
+      qtyFirstResult.seq = seq++;
+      items.push(qtyFirstResult);
+      i++;
+      continue;
+    }
+
+    const inlineResult = tryParseInline(line);
+    if (inlineResult) {
+      const lenDec = parseLengthToDecimal(inlineResult.length);
+      inlineResult.len_dec = lenDec.toFixed(4);
+      inlineResult.seq = seq++;
+      items.push(inlineResult);
+      i++;
+      continue;
+    }
+
+    const atResult = parseAtDelimitedLine(line);
+    if (atResult) {
+      atResult.len_dec = parseLengthToDecimal(atResult.length).toFixed(4);
+      atResult.seq = seq++;
+      items.push(atResult);
+      i++;
+      continue;
+    }
+
+    const sizeMatch = line.match(SIZE_PATTERN_START);
+    if (sizeMatch) {
+      const size = sizeMatch[1].toUpperCase();
+      let grade = "";
+      let qty = 0;
+      let length = "";
+
+      let j = i + 1;
+      while (j < lines.length && j <= i + 5) {
+        const nextLine = lines[j];
+
+        if (isSkipLine(nextLine)) { j++; continue; }
+
+        if (!grade) {
+          const gMatch = nextLine.match(GRADE_PATTERN);
+          if (gMatch && nextLine.trim().replace(/\*+/g, "").match(/^A\d{2,4}/i)) {
+            grade = normalizeGrade(gMatch[0].toUpperCase().replace(/\*+/g, "").trim());
+            j++;
+            continue;
+          }
+        }
+
+        if (qty === 0 && /^\d+$/.test(nextLine.trim())) {
+          qty = parseInt(nextLine.trim(), 10);
+          j++;
+          continue;
+        }
+
+        if (LENGTH_PATTERN.test(nextLine)) {
+          const lm = nextLine.match(LENGTH_PATTERN);
+          if (lm) {
+            length = lm[1]
+              .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+              .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'");
+          }
+          j++;
+          break;
+        }
+
+        j++;
+      }
+
+      if (size && grade && qty > 0 && length) {
+        const lenDec = parseLengthToDecimal(length);
+        items.push({
+          qty,
+          size,
+          grade,
+          length,
+          len_dec: lenDec.toFixed(4),
+          pmark: "",
+          seq: seq++,
+        });
+      }
+
+      i = j;
+    } else {
+      i++;
+    }
+  }
+
+  return items;
+}
+
+function csvEscape(value: string): string {
+  if (value.includes(",") || value.includes('"') || value.includes("\n") || value.includes("'")) {
+    const escaped = value.replace(/"/g, '""');
+    return `"${escaped}"`;
+  }
+  return value;
+}
+
+export function generateCSV(items: QuoteLineItem[]): string {
+  const header = "qty,size,grade,length,len_dec,pmark,seq";
+  const rows = items.map((item) => {
+    return [
+      item.qty,
+      csvEscape(item.size),
+      csvEscape(item.grade),
+      csvEscape(item.length),
+      item.len_dec,
+      csvEscape(item.pmark),
+      item.seq,
+    ].join(",");
+  });
+  return [header, ...rows].join("\n");
+}
